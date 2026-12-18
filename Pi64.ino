@@ -40,6 +40,12 @@
 #include "PI64Logo.h"
 #include "C64GameBrowser.h"
 #include "SkipKeysUtils.h"
+#include "AudioOut.h"
+#include "JoystickRouter.h"
+#include "VideoCore.h"
+#include "EmuCore.h"
+#include "DiskService.h"
+#include "AudioVolume.h"
 #include <Arduino.h>
 #include "hardware/vreg.h"    // Per vreg_set_voltage
 #include "hardware/clocks.h"  // Per clock_configure e clk_peri
@@ -106,105 +112,21 @@ void rebootPicoISR() {
     rp2040.restart();
 }
 
-// -----------------------------------------------------
-//  Core1 main loop — in RAM, IRQ-free
-// -----------------------------------------------------
-void sid_core1_entry() {
-    Serial.println("Core1: SID Audio Loop Starting...");
-    
-    //PRIORITA MASSIMA per interrupt audio 0 = massima
-    irq_set_priority(TIMER_IRQ_1, 0);
-    
-    sid.reset();
-    sid.begin(SID_SAMPLE_RATE);
-    sid.initPWM(AUDIO_PIN);
-    
-    const uint32_t SAMPLE_PERIOD_US = 1000000UL / SID_SAMPLE_RATE;  // circa 45us
-    
-    uint32_t next_sample_time = time_us_32();
-    uint32_t stats_counter = 0;
-    uint32_t max_jitter_us = 0;
-    
-    Serial.printf("Core1: Audio loop ready (period: %lu µs)\n", SAMPLE_PERIOD_US);
-    
-    // ============================================
-    // LOOP PRINCIPALE - TIMING CRITICO
-    // ============================================
-    while (true) {
-        uint32_t now = time_us_32();
-        
-        // attesa attiva per precisione massima
-        while ((int32_t)(time_us_32() - next_sample_time) < 0) {
-            tight_loop_contents();  // polling
-        }
-        
-        
-        //genera sample (NON interrompibile)
-        uint32_t irq_status = save_and_disable_interrupts();
-        sid.audioTick();
-        restore_interrupts(irq_status);
-        
-        // Avanza timestamp PRIMA di controllare overrun
-        next_sample_time += SAMPLE_PERIOD_US;
-        
-        // recupero overrun (se core1 bloccato)
-        uint32_t after = time_us_32();
-        if ((int32_t)(after - next_sample_time) > (int32_t)SAMPLE_PERIOD_US) {
-            // Se molto in ritardo, resetta timeline
-            next_sample_time = after;
-        }
-
-    }
-}
+// v2: sid_core1_entry rimosso. Audio generato da core0 (EmuCore.cpp), video su core1 (VideoCore.cpp).
 
 void sidPlayer_core1_entry() {
-    Serial.println("Core1: SID Audio Loop (22050 Hz)");
-    
+    Serial.println("Core1: SID Player audio (I2S, pilotato dal riempimento del ring)");
+
     sid.reset();
     sid.begin(SID_SAMPLE_RATE);
-    sid.initPWM(AUDIO_PIN);
-
     sid.setQualityMode(SID::QUALITY_FULL);
     Serial.println("SID Player: FULL QUALITY mode");
-    
-    const uint32_t SAMPLE_PERIOD_US = 1000000UL / SID_SAMPLE_RATE;
-    uint32_t next_sample_time = time_us_32();
 
-    while (true) {
-        // Attesa precisa
-        while ((int32_t)(time_us_32() - next_sample_time) < 0) {
-            tight_loop_contents();
-        }
-
-        // Genera campione audio
-        uint32_t irq_status = save_and_disable_interrupts();
-        sid.audioTick();
-        restore_interrupts(irq_status);
-
-        // Avanza tempo
-        next_sample_time += SAMPLE_PERIOD_US;
-    }
+    audioOut.begin();        // I2S su core1 (l'IRQ DMA gira qui)
+    audioOut.freeRun(sid);   // non ritorna
 }
 
-bool video_callback(struct repeating_timer *t) {
-    
-    int cpuCycles = 0;
-    for (int i = 0; i < LINES_PER_CALLBACK; i++) {
-        cpuCycles += cpu.execCPU(CYCLES_PER_LINE);
-        
-        vic2.doRasterLine();
-
-        currentLineInFrame++;
-        if (currentLineInFrame >= RASTER_LINES) {
-            currentLineInFrame = 0;
-        }
-    }
-    
-    cia1.update(cpuCycles);  
-    cia2.update(cpuCycles);
-
-    return true;
-}
+// v2: video_callback rimosso, le raster line girano in emuLoop() su core0.
 
 bool sidPlayer_callback(repeating_timer_t *rt) {
     uint32_t t0 = time_us_32();
@@ -248,10 +170,8 @@ void resetAllDMA() {
         dma_channel_abort(ch);
         dma_channel_wait_for_finish_blocking(ch);
         
-        // libera se era claimed
-        if (dma_channel_is_claimed(ch)) {
-            dma_channel_unclaim(ch);
-        }
+        // v3: i claim NON si rilasciano piu'. TFT_eSPI continua a usare il suo canale: se lo
+        // liberassimo, l'I2S (avviato dopo, su core1) potrebbe riceverlo e i due si pesterebbero.
     }
     
     // reset hardware DMA controller
@@ -281,6 +201,10 @@ void C64setup(bool initAll = true) {
       // setup skip button
       setupSkipButton(SKIP_BUTTON_PIN);
 
+      // v2: pulsante di switch porta joystick (1 <-> 2)
+      pinMode(JOY_PORT_SWITCH_PIN, INPUT_PULLUP);
+      attachInterrupt(digitalPinToInterrupt(JOY_PORT_SWITCH_PIN), portSwitchISR, FALLING);
+
       // setup reset button
       pinMode(REBOOT_BUTTON_PIN, INPUT_PULLUP);
       attachInterrupt(digitalPinToInterrupt(REBOOT_BUTTON_PIN), 
@@ -306,79 +230,27 @@ void C64setup(bool initAll = true) {
       }
 
       if (initAll) {
-          Serial.println("Launching Core1 for SID...");
-          multicore_launch_core1(sid_core1_entry);
-          delay(100); // aspetta che core1 sia pronto
-          delay(500); // aspetta init SID
-
           if (!LittleFS.begin()) {
               Serial.println("Error initializing LittleFS");
               return;
           }
-
           Serial.println("LittleFS initialized successfully");
-          //calcola i microsecondi necessari al rendering di 8 rasterline su c64
-          int timer_frequency_hz = 50 * (RASTER_LINES / LINES_PER_CALLBACK);
-          int timer_period_us = 1000000 / timer_frequency_hz; // ca 513μs
-            
-          add_repeating_timer_us(timer_period_us, video_callback, NULL, &video_timer);
-          irq_set_priority(TIMER_IRQ_0, 64);
-          Serial.printf("Raster:   %dµs @ priority 64\n", timer_period_us);
-            
-          Serial.println("C64 Emulator started");
+
+          // v2: niente core1 audio, niente timer video. SID pronto; il loop parte in C64loop().
+          emuPrepare();
+          Serial.println("C64 Emulator ready (core0: emulazione+audio, core1: video)");
       }
 
 }
 
 void C64loop() {
-    while(true) {
-
-        if (kbToggleRequested) {
-            kbToggleRequested = false;
-            
-            if (virtualKB->isVisible()) {
-                // nascondi tastiera e riattiva joystick per gioco
-                virtualKB->hide();
-                joystickInputDisabled = false;  // riabilita CIA1
-                Serial.println("Hidden Keyboard - Joystick > GAME");
-            } else {
-                // mostra tastiera e disattiva joystick per gioco
-                virtualKB->show();
-                joystickInputDisabled = true;   // disabilita CIA1
-                Serial.println("Visible keyboard - joystick > KEYBOARD");
-            }
-        }
-        
-        // update tastiera virtuale (se visibile)
-        if (virtualKB && virtualKB->isVisible()) {
-            FunduinoJoystick* activeJoy = (joystick2 != nullptr) ? joystick2 : joystick1;
-            if (activeJoy) {
-                uint8_t joyState = activeJoy->read();
-                virtualKB->update(joyState);
-            }
-        }
-
-        // aggiorna stato dma se bus libero
-        if (vic2.dmaInProgress && !tft.dmaBusy()) {
-            vic2.dmaInProgress = false;
-        }
-
-        //aggiorna schermo
-        vic2.updateDisplay();
-        // check sequenza di skip
-        updateSkipSequence(); 
-        // libera da overrun
-        yield();
-    }
+    // v2: core0 = emulazione + audio sincrono (I2S), core1 = video + tastiera virtuale + OSD
+    emuLoop();   // non ritorna
 }
-
-
-
-
 
 void setup() {
     //imposta clock del pico
-    vreg_set_voltage(VREG_VOLTAGE_1_20);
+    vreg_set_voltage(VREG_VOLTAGE_1_30);
     set_sys_clock_khz(PICO_CLOCK_KHZ, true);
     clock_configure(
       clk_peri,
@@ -412,6 +284,9 @@ void setup() {
         while(1);
     }
     
+    // Volume salvato (EEPROM) -> guadagno audio
+    audioVolumeInit();
+
     // Crea menu
     menu = new C64Menu(&tft, activeJoy);
     
@@ -483,6 +358,14 @@ void handleBasic() {
   Serial.printf("Video Timer (TIMER_IRQ_0):     %d\n", irq_get_priority(TIMER_IRQ_0));
   Serial.printf("Keyboard Timer (TIMER_IRQ_1):  %d\n", irq_get_priority(TIMER_IRQ_1));
   Serial.printf("GPIO Bank0 (IO_IRQ_BANK0):     %d\n\n", irq_get_priority(IO_IRQ_BANK0));
+
+  // Dischi D64: trap KERNAL del drive virtuale + servizio SD (core0) + menu FIRE+SKIP (core1).
+  // Solo in BASIC: i giochi usano i propri loader e il pulsante SKIP resta la sequenza "salta intro".
+#if DISK_ENABLE
+  skipSequenceEnabled = false;
+  diskSetEnabled(true);
+  Serial.println("D64 disk support ON: FIRE + SKIP opens the disk menu");
+#endif
 
   C64loop();
 }
