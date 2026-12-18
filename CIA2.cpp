@@ -89,19 +89,19 @@ void CIA2::reset() {
                   getVICBank(), portA, ddrA);
 }
 
-uint8_t CIA2::getEffectivePortA() {
+HOT uint8_t CIA2::getEffectivePortA() {
     // Valore effettivo: (data & ddr) | (~ddr & pull-up)
     // CRITICAL: Maschera ~ddr a 8 bit
     uint8_t effective = (portA & ddrA) | ((~ddrA) & 0xFF);
     return effective;
 }
 
-uint8_t CIA2::getEffectivePortB() {
+HOT uint8_t CIA2::getEffectivePortB() {
     uint8_t effective = (portB & ddrB) | ((~ddrB) & 0xFF);
     return effective;
 }
 
-void CIA2::updateVICBank() {
+HOT void CIA2::updateVICBank() {
     if (!_vic2) return;
     
     // VIC banking: bit 0-1 di Port A, INVERTITI
@@ -113,7 +113,7 @@ void CIA2::updateVICBank() {
 }
  
  
-void CIA2::updateTimerA(uint32_t cycles) {
+HOT void CIA2::updateTimerA(uint32_t cycles) {
     if (!timerA_running) return;
     
     bool underflow = false;
@@ -139,7 +139,7 @@ void CIA2::updateTimerA(uint32_t cycles) {
     updateTimerB(cycles, underflow);
 }
 
-void CIA2::updateTimerB(uint32_t cycles, bool timerA_underflow) {
+HOT void CIA2::updateTimerB(uint32_t cycles, bool timerA_underflow) {
     if (!timerB_running) return;
     
     uint32_t decrementValue = 0;
@@ -177,7 +177,7 @@ void CIA2::updateTimerB(uint32_t cycles, bool timerA_underflow) {
     }
 }
 
-void CIA2::updateTOD() {
+HOT void CIA2::updateTOD() {
     if (!tod_running || !tod_alarm_enabled) return;
     
     uint32_t current_tod = getTODValue();
@@ -191,7 +191,7 @@ void CIA2::updateTOD() {
     }
 }
 
-void CIA2::checkInterrupts() {
+HOT void CIA2::checkInterrupts() {
     // CIA2 genera NMI (Non-Maskable Interrupt)
     bool interrupt_pending = (interruptFlags & interruptMask) != 0;
     
@@ -200,7 +200,7 @@ void CIA2::checkInterrupts() {
     }
 }
 
-void CIA2::triggerInterrupt(uint8_t flag) {
+HOT void CIA2::triggerInterrupt(uint8_t flag) {
     interruptFlags |= flag;
     checkInterrupts();
 }
@@ -214,7 +214,7 @@ void CIA2::setFlagPin(bool state) {
     }
 }
 
-uint8_t CIA2::getVICBank() {
+HOT uint8_t CIA2::getVICBank() {
     uint8_t effective = getEffectivePortA();
     return (~effective) & 0x03;
 }

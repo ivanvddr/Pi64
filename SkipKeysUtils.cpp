@@ -33,6 +33,7 @@ const uint8_t SKIP_SEQUENCE_LENGTH = 11;
 
 // State machine
 volatile bool skipSequenceActive = false;
+volatile bool skipSequenceEnabled = true;
 volatile uint8_t skipSequenceIndex = 0;
 volatile uint32_t skipSequenceTimer = 0;
 volatile bool skipKeyPressed = false;
@@ -42,6 +43,7 @@ volatile uint32_t lastSkipButtonPress = 0;
 
 // ISR del bottone skip
 void skipButtonISR() {
+    if (!skipSequenceEnabled) return;
     uint32_t now = millis();
     
     if (now - lastSkipButtonPress < SKIP_DEBOUNCE_MS) {

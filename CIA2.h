@@ -16,6 +16,7 @@
 #define CIA2_H
 
 #include <stdint.h>
+#include "hot.h"
 #include <Arduino.h>
 
 class cpu;  // Forward declaration
@@ -94,7 +95,7 @@ public:
     }
     
     // Interfaccia principale
-    inline uint8_t read(uint8_t address) {
+    HOT_INL(cia2_read) inline uint8_t read(uint8_t address) {
         address &= 0x0F;
         
         switch (address) {
@@ -193,7 +194,7 @@ public:
         }
     }
 
-    inline void write(uint8_t address, uint8_t value) {
+    HOT_INL(cia2_write) inline void write(uint8_t address, uint8_t value) {
         address &= 0x0F;
         
         switch (address) {
@@ -369,7 +370,7 @@ public:
     }
     
     // Aggiornamento temporizzato
-    inline void update(uint32_t cycles) {
+    HOT_INL(cia2_update) inline void update(uint32_t cycles) {
         updateTimerA(cycles);
         updateTOD();
     }

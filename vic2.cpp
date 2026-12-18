@@ -16,6 +16,9 @@
 #include "cpu.h"
 #include "char_rom.h"
 
+// v2: chiamata (core0) quando l'ultima riga visibile del frame e' completa (definita in EmuCore.cpp)
+void onVicFrameEnd();
+
 // Tabella delle funzioni modalità 
 const ModeFunction vicModes[8] = {
     &vic2::mode0,  // Standard text
@@ -28,12 +31,9 @@ const ModeFunction vicModes[8] = {
     &vic2::mode7   // Invalid bitmap 2
 };
 
-uint16_t vic2::rgbFullFrameBuffer[SCREEN_WIDTH * SCREEN_HEIGHT];
-uint32_t vic2::pixelPairLookup[256];
-bool vic2::lookupInitialized = false;
 
 vic2::vic2() : _cpu(nullptr), memoryBank(0), memoryBankBase(0x0000) {
-    videoBuffer = new uint8_t[BUFFER_SIZE];
+    allocFrameBuffers();   // v2: 3 buffer, videoBuffer = fb[back]
 
     dmaInProgress = false;
     
@@ -69,22 +69,11 @@ vic2::vic2() : _cpu(nullptr), memoryBank(0), memoryBankBase(0x0000) {
 }
 
 vic2::~vic2() {
-    delete[] videoBuffer;
+    for (int i = 0; i < 2; i++) delete[] fb[i];
 }
 
 void vic2::init(TFT_eSPI* display) {
     tft = display;
-    if (!lookupInitialized) {
-        Serial.println("Generazione lookup table pixel...");
-        for (int i = 0; i < 256; i++) {
-            uint8_t highPixel = i >> 4;
-            uint8_t lowPixel = i & 0x0F;
-            pixelPairLookup[i] = ((uint32_t)c64_palette[highPixel] << 16) | c64_palette[lowPixel];
-        }
-        lookupInitialized = true;
-        Serial.println("Lookup table pronta!");
-    }
-    
     dmaInProgress = false;
 
     Serial.println("\n=== TFT CONFIG CHECK ===");
@@ -132,9 +121,10 @@ void vic2::reset() {
     denLatch = false;
     borderFlag = true;
     lineHasSprites = false;
+    memset(spriteLine, 0, sizeof(spriteLine));   // v3: renderSprites azzera solo se lineHasSprites
 
     autoAckPending = false;
-    autoAckTime = 0;
+    autoAckLines = 0;
     
     // FORZA rendering attivo subito!
     rendering_started = true;
@@ -144,7 +134,7 @@ void vic2::reset() {
     Serial.println("VIC-II Reset completed - rendering FORCED ON");
 }
 
-void vic2::fetchVideoMatrix() {
+HOT void vic2::fetchVideoMatrix() {
     if (!badline) {
         bufferValid = false;
         return;
@@ -158,74 +148,6 @@ void vic2::fetchVideoMatrix() {
     }
     
     bufferValid = true;
-}
-
-void vic2::convertAndDisplaySingleBuffer() {
-    // NON entrare se DMA ancora attivo!
-    if (dmaInProgress) {
-        Serial.println("convertAndDisplaySingleBuffer() called while DMA busy!");
-        return;
-    }
-    
-    uint64_t startTime = micros();
-    const int BYTES_PER_ROW = SCREEN_WIDTH >> 1;
-    
-    uint16_t* dstPtr = rgbFullFrameBuffer;
-    uint8_t* srcPtr = videoBuffer;
-    
-    // ===== CONVERSIONE OTTIMIZZATA: Loop unroll 8 byte =====
-    for (int row = 0; row < SCREEN_HEIGHT; row++) {
-        // Processa 8 byte (16 pixel) alla volta
-        int i;
-        for (i = 0; i <= BYTES_PER_ROW - 8; i += 8) {
-            // Prefetch 8 lookup (cache-friendly)
-            uint32_t p0 = pixelPairLookup[srcPtr[0]];
-            uint32_t p1 = pixelPairLookup[srcPtr[1]];
-            uint32_t p2 = pixelPairLookup[srcPtr[2]];
-            uint32_t p3 = pixelPairLookup[srcPtr[3]];
-            uint32_t p4 = pixelPairLookup[srcPtr[4]];
-            uint32_t p5 = pixelPairLookup[srcPtr[5]];
-            uint32_t p6 = pixelPairLookup[srcPtr[6]];
-            uint32_t p7 = pixelPairLookup[srcPtr[7]];
-            
-            // Write burst (16 write consecutive)
-            dstPtr[0]  = p0 >> 16; dstPtr[1]  = p0 & 0xFFFF;
-            dstPtr[2]  = p1 >> 16; dstPtr[3]  = p1 & 0xFFFF;
-            dstPtr[4]  = p2 >> 16; dstPtr[5]  = p2 & 0xFFFF;
-            dstPtr[6]  = p3 >> 16; dstPtr[7]  = p3 & 0xFFFF;
-            dstPtr[8]  = p4 >> 16; dstPtr[9]  = p4 & 0xFFFF;
-            dstPtr[10] = p5 >> 16; dstPtr[11] = p5 & 0xFFFF;
-            dstPtr[12] = p6 >> 16; dstPtr[13] = p6 & 0xFFFF;
-            dstPtr[14] = p7 >> 16; dstPtr[15] = p7 & 0xFFFF;
-            
-            srcPtr += 8;
-            dstPtr += 16;
-        }
-        
-        // Byte rimanenti (ultimi 0-7 byte della riga)
-        for (; i < BYTES_PER_ROW; i++) {
-            uint32_t packed = pixelPairLookup[*srcPtr++];
-            *dstPtr++ = packed >> 16;
-            *dstPtr++ = packed & 0xFFFF;
-        }
-    }
-    
-    uint64_t conversionTime = micros() - startTime;
-    
-    // Setta flag PRIMA di avviare DMA
-    dmaInProgress = true;
-    
-    // ===== AVVIA DMA ASINCRONO =====
-    tft->pushImageDMA(0, 0, SCREEN_WIDTH, SCREEN_HEIGHT, rgbFullFrameBuffer);
-    
-    // NON chiamare dmaWait()! Il DMA gira in background
-    
-    // Log solo se la conversione è lenta (>8ms) 
-    /*
-    if (conversionTime > 8000) {
-        Serial.printf("Conversion slow: %lu μs (%.1f FPS)\n", 
-                      conversionTime, 1000000.0/conversionTime);
-    } */
 }
 
 //super ottimizzato con bypass del PLA
@@ -266,7 +188,7 @@ inline uint8_t vic2::getPixel4bit(uint8_t* buffer, int x, int y) {
     return (pixelIndex & 1) ? (buffer[byteIndex] & 0x0F) : ((buffer[byteIndex] >> 4) & 0x0F);
 }
 
-void vic2::writeRegister(uint8_t address, uint8_t value) {
+HOT void vic2::writeRegister(uint8_t address, uint8_t value) {
     address &= 0x3F;
     
     switch (address) {
@@ -373,8 +295,7 @@ inline void vic2::updateRaster() {
 inline void vic2::checkRasterIRQ() {
 
       if (autoAckPending) {
-        uint32_t now = micros();
-        if ((int32_t)(now - autoAckTime) >= 0) {  // Timeout scaduto
+        if (--autoAckLines <= 0) {  // Timeout scaduto (v2: in raster line emulate, non in us reali)
             registers[0x19] &= ~0x01;
             rasterIRQTriggered = false;
             autoAckPending = false;
@@ -395,7 +316,7 @@ inline void vic2::checkRasterIRQ() {
             
             // Avvia il timer per l'auto-ACK (50 cicli CPU)
             rasterIRQAckDelay = 50;
-            autoAckTime = micros() + 100;
+            autoAckLines = VIC_IRQ_AUTOACK_LINES;   // v3: valvola di sicurezza, vedi config_v2.h
             autoAckPending = true;
             
             if (registers[0x19] & 0x7F) {
@@ -431,8 +352,8 @@ inline void vic2::clearSpriteLine() {
     lineHasSprites = false;
 }
 
-void vic2::renderSprites(int rasterY) {
-    clearSpriteLine();
+HOT void vic2::renderSprites(int rasterY) {
+    if (lineHasSprites) clearSpriteLine();   // v3: memset solo se la linea precedente aveva sprite
     
     uint8_t spriteEnable = registers[0x15];
     if (!spriteEnable) return;
@@ -542,7 +463,7 @@ void vic2::renderSprites(int rasterY) {
 }
 
 // MODE 0 - Standard Text 
-void vic2::mode0(uint8_t* buffer, int y, uint16_t vc) {
+HOT void vic2::mode0(uint8_t* buffer, int y, uint16_t vc) {
     // Pre-fetch costanti (una sola lettura registro)
     const uint8_t bgColor = registers[0x21] & 0x0F;
     const int currentScreenY = y >> 3;  // Shift invece di divisione
@@ -573,15 +494,7 @@ void vic2::mode0(uint8_t* buffer, int y, uint16_t vc) {
     }
     
     // === CURSORE: Gestione blink ottimizzata ===
-    static uint32_t lastBlinkTime = 0;
-    static bool blinkState = true;
-    const uint32_t now = millis();
-    
-    // Aggiorna blink solo quando necessario (risparmia chiamate millis())
-    if ((now - lastBlinkTime) >= 500) {
-        blinkState = !blinkState;
-        lastBlinkTime = now;
-    }
+    // v3: blinkState aggiornato una volta per frame in doRasterLine()
     
     // Pre-fetch coordinate cursore una sola volta
     const bool hasCursor = (_cpu && simpleCursor);
@@ -629,7 +542,7 @@ void vic2::mode0(uint8_t* buffer, int y, uint16_t vc) {
 
 
 // MODE 1 - Multicolor Text
-void vic2::mode1(uint8_t* buffer, int y, uint16_t vc) {
+HOT void vic2::mode1(uint8_t* buffer, int y, uint16_t vc) {
 
     if (idle) {
         uint8_t charByte = getRawMemoryByte((memoryBank * 0x4000) + 0x3FFF);
@@ -705,7 +618,7 @@ void vic2::mode1(uint8_t* buffer, int y, uint16_t vc) {
 
 
 // MODE 2 - Standard Bitmap (per giochi)
-void vic2::mode2(uint8_t* buffer, int y, uint16_t vc) {
+HOT void vic2::mode2(uint8_t* buffer, int y, uint16_t vc) {
     uint16_t bitmapBase = getBitmapBase();
     
     int bufferOffset = y * (SCREEN_WIDTH >> 1);
@@ -744,7 +657,7 @@ void vic2::mode2(uint8_t* buffer, int y, uint16_t vc) {
 
 
 // MODE 3 - Multicolor Bitmap (giochi grafici)
-void vic2::mode3(uint8_t* buffer, int y, uint16_t vc) {
+HOT void vic2::mode3(uint8_t* buffer, int y, uint16_t vc) {
 
       if (idle) {
         uint8_t bitmapByte = getRawMemoryByte((memoryBank * 0x4000) + 0x3FFF);
@@ -812,7 +725,7 @@ void vic2::mode3(uint8_t* buffer, int y, uint16_t vc) {
 
 
 // MODE 4 - Extended Color Text
-void vic2::mode4(uint8_t* buffer, int y, uint16_t vc) {
+HOT void vic2::mode4(uint8_t* buffer, int y, uint16_t vc) {
     // Pre-carica i 4 background color
     uint8_t bgColors[4] = {
         static_cast<uint8_t>(registers[0x21] & 0x0F),
@@ -860,7 +773,7 @@ void vic2::mode4(uint8_t* buffer, int y, uint16_t vc) {
 
 // MODE 5 - Invalid Text (ECM=1, BMM=0, MCM=1)
 // Su VIC-II reale: si comporta come Extended Color Text ma con glitch
-void vic2::mode5(uint8_t* buffer, int y, uint16_t vc) {
+HOT void vic2::mode5(uint8_t* buffer, int y, uint16_t vc) {
     // Modalità 5: simile a Extended Color Text (mode4) ma con comportamenti strani
     uint8_t bgColors[4] = {
         static_cast<uint8_t>(registers[0x21] & 0x0F),
@@ -918,7 +831,7 @@ void vic2::mode5(uint8_t* buffer, int y, uint16_t vc) {
 
 
 // MODE 6 - Invalid Bitmap 1 (ECM=1, BMM=1, MCM=0)
-void vic2::mode6(uint8_t* buffer, int y, uint16_t vc) {
+HOT void vic2::mode6(uint8_t* buffer, int y, uint16_t vc) {
     // Simile a Standard Bitmap (mode2) ma con ECM=1
     uint16_t bitmapBase = getBitmapBase();
     
@@ -972,7 +885,7 @@ void vic2::mode6(uint8_t* buffer, int y, uint16_t vc) {
 
 
 // MODE 7 - Invalid Bitmap 2 (ECM=1, BMM=1, MCM=1)
-void vic2::mode7(uint8_t* buffer, int y, uint16_t vc) {
+HOT void vic2::mode7(uint8_t* buffer, int y, uint16_t vc) {
     // Simile a Multicolor Bitmap (mode3) ma con ECM=1
     uint8_t bgColor = registers[0x21] & 0x0F;
     uint16_t bitmapBase = getBitmapBase();
@@ -1024,7 +937,7 @@ void vic2::mode7(uint8_t* buffer, int y, uint16_t vc) {
 }
 
 
-void vic2::doRasterLine() {
+HOT void vic2::doRasterLine() {
     updateRaster();
     
     if (rasterLine == 0) {
@@ -1038,6 +951,9 @@ void vic2::doRasterLine() {
         
         // Reset frame ready all'inizio del frame
         frameBufferReady = false;
+
+        // v3: blink cursore ogni 25 frame (~500 ms) senza chiamare millis() a ogni riga
+        if (++blinkFrames >= 25) { blinkFrames = 0; blinkState = !blinkState; }
     }
     
     if (!rendering_started) return;
@@ -1099,6 +1015,8 @@ void vic2::doRasterLine() {
         
         int bufferOffset = displayLine * (SCREEN_WIDTH >> 1);
         memset(videoBuffer + bufferOffset, packedBorder, SCREEN_WIDTH >> 1);
+    } else if (skipPixels && registers[0x15] == 0) {
+        // v2: frame saltato e nessuno sprite abilitato -> niente collisioni da calcolare, pixel non necessari
     } else {
         // Modalità normale: renderizza sempre
         uint8_t mode = (getECM() ? 4 : 0) | (getBMM() ? 2 : 0) | (getMCM() ? 1 : 0);
@@ -1129,67 +1047,12 @@ void vic2::doRasterLine() {
     // Setta frameBufferReady SEMPRE alla linea 199
     if (displayLine == 199) {
         frameBufferReady = true;
+        onVicFrameEnd();   // pubblica il frame a core1 + decisione frame skip
     }
 }
-
-void vic2::updateDisplay() {
-    uint32_t currentTime = micros();
-    
-    // Se DMA è attivo, verifica se è finito
-    if (dmaInProgress) {
-        if (tft->dmaBusy()) {
-            // DMA ancora in corso - NON fare nulla
-            return;
-        } else {
-            // DMA finito!
-            dmaInProgress = false;
-        }
-    }
-    
-    // Timeout DMA (se bloccato da >100ms, forza reset)
-    static uint32_t dmaStartTime = 0;
-    if (dmaInProgress) {
-        if (dmaStartTime == 0) {
-            dmaStartTime = currentTime;
-        } else if (currentTime - dmaStartTime > 100000) {  // 100ms timeout
-            Serial.println("DMA TIMEOUT! Force reset");
-            dmaInProgress = false;
-            dmaStartTime = 0;
-        }
-    } else {
-        dmaStartTime = 0;
-    }
-    
-    // Limita refresh a 20 FPS (50ms)
-    if (currentTime - lastDisplayUpdate < DISPLAY_INTERVAL_US) {
-        return;
-    }
-    
-    // Verifica che il frame sia pronto
-    if (!frameBufferReady) {
-        return;
-    }
-    
-    // ============================================
-    // A QUESTO PUNTO:
-    // - DMA è finito (dmaInProgress = false)
-    // - Il nuovo frame è pronto (frameBufferReady = true)
-    // - È il momento giusto per convertire e avviare DMA
-    // ============================================
-    
-    // Converti e avvia DMA (non bloccante!)
-    convertAndDisplaySingleBuffer();
-    
-    // Reset flag SOLO DOPO che DMA è partito
-    if (dmaInProgress) {
-        frameBufferReady = false;
-        lastDisplayUpdate = currentTime;
-    }
-}
-
 
 // Sprite application
-void vic2::applySpritesOptimized(int displayLine) {
+HOT void vic2::applySpritesOptimized(int displayLine) {
     uint8_t bgColorReg = registers[0x21] & 0x0F;
     
     for (int screenX = 0; screenX < SCREEN_WIDTH; screenX++) {

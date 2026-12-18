@@ -90,18 +90,18 @@ void CIA1::reset() {
     Serial.println("CIA1 reset completed");
 }
 
-uint8_t CIA1::getEffectivePortA() {
+HOT uint8_t CIA1::getEffectivePortA() {
     // Valore effettivo: (data & ddr) | (~ddr & pull-up)
     uint8_t effective = (portA & ddrA) | ((~ddrA) & 0xFF);
     return effective;
 }
 
-uint8_t CIA1::getEffectivePortB() {
+HOT uint8_t CIA1::getEffectivePortB() {
     uint8_t effective = (portB & ddrB) | ((~ddrB) & 0xFF);
     return effective;
 }
 
-void CIA1::updateTOD() {
+HOT void CIA1::updateTOD() {
     uint8_t tenth = fromBCD(todTenth);
     uint8_t sec = fromBCD(todSec);
     uint8_t min = fromBCD(todMin);
@@ -138,7 +138,7 @@ void CIA1::updateTOD() {
     }
 }
 
-void CIA1::checkInterrupts() {
+HOT void CIA1::checkInterrupts() {
     // CIA1 genera IRQ (maskable interrupt)
     bool interrupt_pending = (interruptFlags & interruptMask) != 0;
     if (interrupt_pending && _cpu) {
@@ -146,7 +146,7 @@ void CIA1::checkInterrupts() {
     }
 }
 
-void CIA1::triggerInterrupt(uint8_t flag) {
+HOT void CIA1::triggerInterrupt(uint8_t flag) {
     // Set interrupt flag se quella sorgente è abilitata nella mask
     if (interruptMask & flag) {
         interruptFlags |= flag;

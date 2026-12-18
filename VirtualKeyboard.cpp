@@ -14,6 +14,8 @@
  */
 #include "VirtualKeyboard.h"
 
+void uiDelay(uint32_t ms);   // v3: uiDelay() che continua a servire l'audio (VideoCore.cpp)
+
 // ============================================
 // LAYOUT COMPLETO C64 - 4 RIGHE × 16 COLONNE
 // ============================================
@@ -306,7 +308,7 @@ void VirtualKeyboard::pressKey(uint8_t x, uint8_t y) {
         noInterrupts();
         PS2Keyboard::keyMatrix[1] &= ~(1 << 7);  // SHIFT
         interrupts();
-        delay(20);
+        uiDelay(20);
     }
     
     // Premi tasto principale
@@ -319,7 +321,7 @@ void VirtualKeyboard::pressKey(uint8_t x, uint8_t y) {
                   KB_Y_START + cursorY * KEY_HEIGHT + 1,
                   KEY_WIDTH - 2, KEY_HEIGHT - 2, 
                   TFT_WHITE);
-    delay(80);
+    uiDelay(80);
     
     // Rilascia tasto
     noInterrupts();
@@ -328,7 +330,7 @@ void VirtualKeyboard::pressKey(uint8_t x, uint8_t y) {
     
     // Rilascia SHIFT se usato
     if (needsShift) {
-        delay(20);
+        uiDelay(20);
         noInterrupts();
         PS2Keyboard::keyMatrix[1] |= (1 << 7);
         interrupts();

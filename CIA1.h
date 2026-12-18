@@ -18,6 +18,8 @@
 
 #include "PS2Keyboard.h"
 #include "FunduinoJoystick.h"
+#include "hot.h"
+#include "JoystickRouter.h"
 #include <stdint.h>
 
 class PS2Keyboard;
@@ -108,7 +110,7 @@ public:
     void init(cpu* cpuRef, PS2Keyboard* keyboard);
     void reset();
     
-    inline uint8_t read(uint8_t address) {
+    HOT_INL(cia1_read) inline uint8_t read(uint8_t address) {
         address &= 0x0F;
         
         static uint32_t lastDebugTime = 0;
@@ -120,9 +122,9 @@ public:
                 {
                     uint8_t effective = (portA & ddrA) | ((~ddrA) & 0xFF);
                     
-                    // JOYSTICK 2 su Port A
-                    if (!joystickInputDisabled && joystickPort2) {
-                        uint8_t joy2State = joystickPort2->read();
+                    // v2: unico joystick fisico, instradato sulla porta C64 2 (CIA1 Port A)
+                    if (!joystickInputDisabled && joystickPort1 && g_joyPort == 2) {
+                        uint8_t joy2State = joystickPort1->read();
                         effective &= joy2State;
                     }
                     
@@ -144,8 +146,8 @@ public:
                     // Combina con output bits
                     result = (result & ~ddrB) | (portB & ddrB);
                     
-                    // JOYSTICK 1 su Port B
-                    if (!joystickInputDisabled && joystickPort1) {
+                    // v2: unico joystick fisico, instradato sulla porta C64 1 (CIA1 Port B)
+                    if (!joystickInputDisabled && joystickPort1 && g_joyPort == 1) {
                         uint8_t joy1State = joystickPort1->read();
                         result &= joy1State;
                     }
@@ -212,7 +214,7 @@ public:
         }
     }
 
-    inline void write(uint8_t address, uint8_t value) {
+    HOT_INL(cia1_write) inline void write(uint8_t address, uint8_t value) {
         address &= 0x0F;
         
         switch (address) {
@@ -341,7 +343,7 @@ public:
         }
     }
 
-    inline void update(uint32_t cycles) {
+    HOT_INL(cia1_update) inline void update(uint32_t cycles) {
         // Update Timer A
         if (timerA_running) {
             bool underflow = false;

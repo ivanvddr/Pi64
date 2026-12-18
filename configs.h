@@ -23,11 +23,6 @@
 // Configurazione HW
 // =====================
 
-// Display SPI (ILI9341)
-#define TFT_CS   17
-#define TFT_DC   21
-#define TFT_RST  20  // Se non usato, metti -1
-
 #define DEBUG
 
 const int C64_CLOCK_HZ = 985248;  // Clock PAL C64
@@ -41,12 +36,12 @@ const int LINES_PER_CALLBACK = 8; // Processa 8 linee per volta (312/8 = 39 call
 #define SECTION_HEIGHT 40
 const int NR_SECTIONS = SCREEN_HEIGHT / SECTION_HEIGHT;
 
-#define PICO_CLOCK_KHZ 276000
-//#define PICO_CLOCK_KHZ 300000
+//#define PICO_CLOCK_KHZ 276000
+#define PICO_CLOCK_KHZ 300000
 
 // PS/2 Keyboard
-#define PS2_CLOCK_PIN 28
-#define PS2_DATA_PIN 27
+#define PS2_CLOCK_PIN 15
+#define PS2_DATA_PIN 14
 #define SKIP_DEBOUNCE_MS 300
 #define KB_LAYOUT PS2_LAYOUT_IT
 
@@ -58,7 +53,7 @@ const int NR_SECTIONS = SCREEN_HEIGHT / SECTION_HEIGHT;
 //#define SID_SAMPLE_RATE 44100
 //#define SID_SAMPLE_RATE 31250
 //#define SID_SAMPLE_RATE 18000  // Ottimizzato per PolyBLEP selettivo @ 250MHz
-#define AUDIO_PIN  15
+// AUDIO_PIN (PWM) non piu' usato: l'audio esce su I2S (vedi config_v2.h)
 #define SID_BATCH_SIZE 32
 
 // SD Card
@@ -75,10 +70,10 @@ inline uint16_t swapBytes(uint16_t color) {
 // Cursor semplificato
 const bool simpleCursor = true;
 
-#define SKIP_BUTTON_PIN 14
-#define REBOOT_BUTTON_PIN 26
+#define SKIP_BUTTON_PIN 8   // GP8 (prima 14: in conflitto con PS2_DATA_PIN)
+#define REBOOT_BUTTON_PIN 1
 
-#define KB_TOGGLE_PIN 22  
+#define KB_TOGGLE_PIN 7  
 
 // Opzionale: Configurazione tastiera virtuale
 #define VIRTUAL_KB_Y_START 200  // Posizione Y dove inizia tastiera
@@ -125,5 +120,8 @@ inline const uint16_t c64_palette[16] = {
 0x75AD
 };
 
+
+// ---- Pi64 v2: joystick singolo, I2S, pacing audio, frame skip ----
+#include "config_v2.h"
 
 #endif

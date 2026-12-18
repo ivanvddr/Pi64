@@ -13,6 +13,7 @@
  * Vedi la licenza GPLv3 per maggiori dettagli.
  */
 #include "C64Menu.h"
+#include "AudioVolume.h"
 
 C64Menu::C64Menu(TFT_eSPI* display, FunduinoJoystick* joystick) {
     tft = display;
@@ -21,6 +22,8 @@ C64Menu::C64Menu(TFT_eSPI* display, FunduinoJoystick* joystick) {
     selectedItem = MENU_BASIC;
     lastSelectedItem = MENU_BASIC;
     lastJoyTime = 0;
+    volDirty = false;
+    volChangedAt = 0;
     
     logo = nullptr;
     logoWidth = 0;
@@ -87,6 +90,12 @@ void C64Menu::drawMenuItems() {
 void C64Menu::drawMenuItem(MenuItem item, bool selected) {
     int y = getMenuItemY(item);
     const char* text = getMenuItemText(item);
+    char volBuf[24];
+    if (item == MENU_VOLUME) {                       // "VOLUME  70%", con le frecce quando e' selezionato
+        unsigned pct = (unsigned)audioVolumeLevel() * 100 / AUDIO_VOLUME_STEPS;
+        snprintf(volBuf, sizeof(volBuf), selected ? "< VOLUME %u%% >" : "VOLUME %u%%", pct);
+        text = volBuf;
+    }
     
     // Cancella area voce (per aggiornamento)
     tft->fillRect(0, y - 2, 320, 26, TFT_BLUE);
@@ -95,7 +104,10 @@ void C64Menu::drawMenuItem(MenuItem item, bool selected) {
     tft->setTextSize(2);
     tft->setTextDatum(TC_DATUM); // in alto centro (TC)
     
-    if (selected) {
+    if (selected && item == MENU_VOLUME) {
+        tft->setTextColor(TFT_WHITE);
+        tft->drawString(text, 160, y);
+    } else if (selected) {
         // voce selezionata: disegna '>' prima del testo
         tft->setTextColor(TFT_WHITE);
         
@@ -116,7 +128,7 @@ int C64Menu::getMenuItemY(MenuItem item) {
     // Logo termina circa a Y=100 (20 + altezza logo)
     // Inizia menu da Y=110
     int startY = 110;
-    int spacing = 35;
+    int spacing = 28;                                // 4 voci: l'ultima finisce prima dei crediti (y~227)
     
     return startY + (item * spacing);
 }
@@ -129,12 +141,31 @@ const char* C64Menu::getMenuItemText(MenuItem item) {
             return "GAMES BROWSER";
         case MENU_SID:    
             return "SID PLAYER";
+        case MENU_VOLUME:
+            return "VOLUME";                         // il testo con la percentuale lo compone drawMenuItem()
         default:
             return "???";
     }
 }
 
+void C64Menu::adjustVolume(int delta) {
+    int l = (int)audioVolumeLevel() + delta;
+    if (l < 0) l = 0;
+    if (l > AUDIO_VOLUME_STEPS) l = AUDIO_VOLUME_STEPS;
+    if (l == (int)audioVolumeLevel()) return;
+    audioVolumeSet((uint8_t)l);
+    volDirty = true;
+    volChangedAt = millis();
+    drawMenuItem(MENU_VOLUME, true);
+}
+
 MenuAction C64Menu::update() {
+    // Salva il volume in flash a modifiche finite (il core1 non e' ancora partito: la scrittura e' sicura)
+    if (volDirty && millis() - volChangedAt > 1500) {
+        audioVolumeSave();
+        volDirty = false;
+    }
+
     // Leggi joystick
     uint8_t joyState = joy->read();
     
@@ -184,9 +215,17 @@ MenuAction C64Menu::update() {
         return ACTION_NONE;
     }
     
+    // LEFT / RIGHT: regolano il volume quando e' selezionata la voce VOLUME
+    if (selectedItem == MENU_VOLUME && (!(joyState & 0x04) || !(joyState & 0x08))) {
+        lastJoyTime = now;
+        adjustVolume((joyState & 0x04) ? +1 : -1);   // bit 2 = LEFT, bit 3 = RIGHT (0 = premuto)
+        return ACTION_NONE;
+    }
+
     // FIRE: conferma selezione
     if (!(joyState & 0x10)) {  // Bit 4 = FIRE
         lastJoyTime = now;
+        if (selectedItem == MENU_VOLUME) return ACTION_NONE;   // il volume si regola con sinistra/destra
         
         // Feedback visivo: lampeggio
         drawMenuItem(selectedItem, false);
@@ -194,6 +233,8 @@ MenuAction C64Menu::update() {
         drawMenuItem(selectedItem, true);
         delay(100);
         
+        if (volDirty) { audioVolumeSave(); volDirty = false; }
+
         // Ritorna azione corrispondente
         switch (selectedItem) {
             case MENU_BASIC:

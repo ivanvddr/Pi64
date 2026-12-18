@@ -18,6 +18,8 @@
 #include <Arduino.h>
 #include <TFT_eSPI.h>
 #include "configs.h"
+#include "pico/critical_section.h"
+#include "hot.h"
 
 // Forward declaration
 class cpu;
@@ -52,14 +54,16 @@ private:
     static const uint32_t DISPLAY_INTERVAL_US = 33333; // 30 FPS = 33ms
     //static const uint32_t DISPLAY_INTERVAL_US = 40000; // 25 FPS = 40ms
     //static const uint32_t DISPLAY_INTERVAL_US = 50000; // 20 FPS = 50ms
-    // Buffer RGB565 statico per evitare allocazioni continue
-    static uint16_t rgbFullFrameBuffer[SCREEN_WIDTH * SCREEN_HEIGHT];
-    
-    void convertAndDisplaySingleBuffer();
+    // v3: doppio buffer 4-bit con handshake (core0 scrive, core1 legge, nessuno si blocca)
+    uint8_t* fb[2];
+    uint8_t fbBack, fbFront;
+    volatile bool fbFresh, fbBusy;
+    uint8_t blinkFrames = 0;   // v3: blink del cursore contato in frame (niente millis() per riga)
+    bool blinkState = true;
+    critical_section_t fbLock;
+    int autoAckLines = 0;   // auto-ACK IRQ raster contato in raster line emulate
 
-    // Lookup table (anche questa statica)
-    static uint32_t pixelPairLookup[256];
-    static bool lookupInitialized;
+    // (v3: lookup di conversione spostata in VideoCore.cpp)
     
     // Registri VIC-II
     uint8_t registers[VIC_REGISTERS_COUNT];
@@ -193,7 +197,14 @@ public:
 
     inline uint8_t getRawMemoryByte(uint16_t addr) __attribute__((always_inline));
 
-    void updateDisplay();
+    // v2: pipeline video (implementato in VideoCore.cpp)
+    void allocFrameBuffers();
+    bool publishFrame();                  // core0: fine frame; false = core1 occupato, frame scartato
+    const uint8_t* acquireFrame();        // core1: frame completo (nullptr se nessuno nuovo)
+    void releaseFrame();                  // core1: ha finito di leggere il frame
+    void presentFrame(const uint8_t* src);// core1: conversione a strip + DMA verso il TFT
+    void videoCoreInit();                 // core1: LUT di conversione
+    volatile bool skipPixels = false;     // true = frame saltato: core0 puo' non disegnare i pixel
 
     // Metodi privati per rendering
     void mode0(uint8_t* buffer, int y, uint16_t vc);  // Standard text
@@ -214,7 +225,7 @@ public:
     void reset();
     
     // Interfaccia registri VIC-II
-    inline uint8_t readRegister(uint8_t address) {
+    HOT_INL(vic2_readRegister) inline uint8_t readRegister(uint8_t address) {
         address &= 0x3F;
         
         switch (address) {

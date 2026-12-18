@@ -18,6 +18,7 @@
 #define CPU_H
 
 #include "configs.h"
+#include "hot.h"
 #include "SID_shared.h"
 #include "PLA.h"
 #include "vic2.h"
@@ -80,6 +81,9 @@ public:
   uint8_t colorram[1024];
   
   void stopBasic();
+  // Drive D64 virtuale (solo modalita' BASIC): intercetta le routine seriali del KERNAL
+  void setDiskTraps(bool en) { diskTrapsEnabled = en; }
+  bool diskTrapsActive() const { return diskTrapsEnabled; }
   void setVic(vic2* vic2);
   void setupCIA1(CIA1* cia1);
   void setupCIA2(CIA2* cia2);
@@ -109,6 +113,18 @@ private:
   inline uint16_t pull16() __attribute__((always_inline));
   inline uint8_t pull8() __attribute__((always_inline));
   
+  // Trap host per il drive D64: opcode $02 (JAM, altrimenti NOP) restituito dal fetch solo agli
+  // indirizzi KERNAL delle routine seriali. Sul percorso RAM (>95% dei fetch) non costa nulla.
+  bool diskTrapsEnabled = false;
+  void op_hosttrap();
+  static inline bool isDiskTrapAddr(uint16_t a) {
+    switch (a) {
+      case 0xED09: case 0xED0C: case 0xEDB9: case 0xEDC7:
+      case 0xEDDD: case 0xEDEF: case 0xEDFE: case 0xEE13: return true;
+      default: return false;
+    }
+  }
+
   // CPU registers
   uint16_t pc;
   uint8_t sp, a, x, y, cpustatus;
@@ -413,7 +429,36 @@ private:
   // OTTIMIZZAZIONE: mem_read_fast e mem_write_fast inline
   // ========================================================================
   
-  inline uint8_t mem_read_fast(uint16_t addr) {
+  // v3: fast path (RAM < $A000, >95% degli accessi) sempre inline; il resto in una funzione in RAM
+  inline __attribute__((always_inline)) uint8_t mem_read_fast(uint16_t addr) {
+    if (__builtin_expect(addr < 0xA000, 1)) return memory[addr];
+    return mem_read_slow(addr);
+  }
+  // Fetch dell'opcode: come mem_read_fast, ma sopra $A000 passa per fetch_slow (trap KERNAL)
+  inline __attribute__((always_inline)) uint8_t mem_fetch(uint16_t addr) {
+    if (__builtin_expect(addr < 0xA000, 1)) return memory[addr];
+    return fetch_slow(addr);
+  }
+  HOT_INL(cpu_fetch_slow) __attribute__((noinline)) uint8_t fetch_slow(uint16_t addr) {
+    if (__builtin_expect(diskTrapsEnabled, 0) && (uint16_t)(addr - 0xED00) < 0x0200 && isDiskTrapAddr(addr) &&
+        _pla && _pla->memConfig.regions[addr >> 12] == MEM_KERNAL) return 0x02;
+    return mem_read_slow(addr);
+  }
+
+  inline __attribute__((always_inline)) void mem_write_fast(uint16_t addr, uint8_t value) {
+    if (__builtin_expect((uint16_t)(addr - 2) < (uint16_t)(0xA000 - 2), 1)) { memory[addr] = value; return; }
+    mem_write_slow(addr, value);
+  }
+
+  // v3: istruzioni read-modify-write (ASL/LSR/ROL/ROR/INC/DEC su memoria). Il 6502 vero scrive PRIMA il valore
+  // originale (scrittura "fantasma") e poi il risultato. Sulla RAM e' invisibile, ma sui registri I/O conta:
+  // ASL/INC/LSR/DEC $D019 confermano cosi' l'IRQ raster col valore originale. Senza, l'IRQ restava attivo.
+  inline __attribute__((always_inline)) void mem_write_rmw(uint16_t addr, uint8_t oldv, uint8_t newv) {
+    if (__builtin_expect((addr & 0xF000) == 0xD000, 0)) mem_write_fast(addr, oldv);
+    mem_write_fast(addr, newv);
+  }
+
+  HOT_INL(cpu_mem_read_slow) __attribute__((noinline)) uint8_t mem_read_slow(uint16_t addr) {
     // FAST PATH 1: Zero page e stack (>80% degli accessi)
     if (addr < 0x0200) {
         return memory[addr];
@@ -463,7 +508,7 @@ private:
       }
   }   
 
-  inline void mem_write_fast(uint16_t addr, uint8_t value) {
+  HOT_INL(cpu_mem_write_slow) __attribute__((noinline)) void mem_write_slow(uint16_t addr, uint8_t value) {
     // FAST PATH: Port registers
     if (addr < 0x0002) {
         memory[addr] = value;

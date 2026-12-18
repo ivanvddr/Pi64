@@ -16,8 +16,6 @@
 #include "hardware/pwm.h"
 #include "hardware/clocks.h"
 
-const float MASTER_VOLUME = 0.3f;
-
 // rate periods (invariati)
 const uint16_t SID::RATE_PERIODS[16] = {
     9, 32, 63, 95, 149, 220, 267, 313,
@@ -58,6 +56,8 @@ void SID::begin(uint32_t fs) {
         uint32_t samples = (cycles * sampleRate) / C64_CLOCK_HZ;
         if (samples == 0) samples = 1;
         
+        atkPeriod[i]    = RATE_PERIODS[i] / 100;
+        decRelPeriod[i] = RATE_PERIODS[i] / 50;
         atkStep[i] = 4095 / samples;
         decRelStep[i] = 4095 / samples;
         
@@ -65,6 +65,13 @@ void SID::begin(uint32_t fs) {
         if (decRelStep[i] == 0) decRelStep[i] = 1;
     }
     
+    for (int i = 0; i < 4096; ++i) {
+        int32_t scaled = (int32_t)(DAC_TABLE[i] >> 2) - 16384;
+        if (scaled > 32767) scaled = 32767;
+        if (scaled < -32768) scaled = -32768;
+        dacLut[i] = (int16_t)scaled;
+    }
+
     for (int i = 0; i < 3; ++i) recalcPhaseInc(i);
     updateFilterCoeff();
     
@@ -113,7 +120,7 @@ void SID::setQualityMode(QualityMode mode) {
 }
 
 // chiama versione appropriata alla modalita corrente
-int16_t SID::audioTick() {
+HOT int16_t SID::audioTick() {
     switch (currentQuality) {
         case QUALITY_FULL:
             return audioTick_Full();
@@ -128,7 +135,7 @@ int16_t SID::audioTick() {
 
 
 // VERSIONE 1: full
-int16_t SID::audioTick_Full() {
+HOT int16_t SID::audioTick_Full() {
     // Sync ogni 22 sample
     static uint8_t sync_counter = 0;
     if (++sync_counter >= syncInterval ) {
@@ -182,23 +189,13 @@ int16_t SID::audioTick_Full() {
     // anti-aliasing (solo FULL)
     sample = applyAntiAliasing(sample);
     
-    // PWM output
-    dither_lfsr ^= (dither_lfsr << 13);
-    dither_lfsr ^= (dither_lfsr >> 17);
-    dither_lfsr ^= (dither_lfsr << 5);
-    int16_t dither = ((dither_lfsr & 0xFF) >> 1) - 64;
-    
-    int32_t pwm_val = 256 + ((int32_t)(sample * MASTER_VOLUME + dither) >> 7);
-    if (pwm_val < 16) pwm_val = 16;
-    if (pwm_val > 495) pwm_val = 495;
-    
-    pwm_set_gpio_level(AUDIO_PIN, (uint16_t)pwm_val);
+    // v2: nessuna uscita PWM. Il campione ritornato va a AudioOut (I2S).
     
     return sample;
 }
 
 // VERSIONE 2: bilanciato (filtro 32-bit, sync ridotto)
-int16_t SID::audioTick_Balanced() {
+HOT int16_t SID::audioTick_Balanced() {
     // Sync ogni 44 sample
     static uint8_t sync_counter = 0;
     if (++sync_counter >= syncInterval ) {
@@ -240,22 +237,14 @@ int16_t SID::audioTick_Balanced() {
     
     int16_t sample = (int16_t)finalMix;
 
-    // PWM output (semplificato)
-    dither_lfsr ^= (dither_lfsr << 13);
-    int16_t dither = ((dither_lfsr >> 16) & 0x7F) - 64;
-    
-    int32_t pwm_val = 256 + ((int32_t)(sample * MASTER_VOLUME / 2 + dither) >> 7);
-    if (pwm_val < 16) pwm_val = 16;
-    if (pwm_val > 495) pwm_val = 495;
-    
-    pwm_set_gpio_level(AUDIO_PIN, (uint16_t)pwm_val);
+    // v2: nessuna uscita PWM. Il campione ritornato va a AudioOut (I2S).
     
     return sample;
 }
 
 
 // VERSIONE 3: fast (minimo overhead)
-int16_t SID::audioTick_Fast() {
+HOT int16_t SID::audioTick_Fast() {
     // Sync ogni 44 sample
     static uint8_t sync_counter = 0;
     if (++sync_counter >= syncInterval ) {
@@ -293,15 +282,7 @@ int16_t SID::audioTick_Fast() {
     
     int16_t sample = (int16_t)finalMix;
     
-    // PWM output (minimale)
-    dither_lfsr ^= (dither_lfsr << 13);
-    int16_t dither = ((dither_lfsr >> 16) & 0x7F) - 64;
-    
-    int32_t pwm_val = 256 + ((int32_t)(sample  * MASTER_VOLUME / 2 + dither) >> 7);
-    if (pwm_val < 16) pwm_val = 16;
-    if (pwm_val > 495) pwm_val = 495;
-    
-    pwm_set_gpio_level(AUDIO_PIN, (uint16_t)pwm_val);
+    // v2: nessuna uscita PWM. Il campione ritornato va a AudioOut (I2S).
     
     return sample;
 }
@@ -311,7 +292,7 @@ int16_t SID::audioTick_Fast() {
 // ============================================
 
 // VERSIONE FULL (con 64-bit math)
-int16_t SID::applyMultiFilter_Full(int32_t sum) {
+HOT int16_t SID::applyMultiFilter_Full(int32_t sum) {
     uint8_t filtMask = resFilt & 0x0F;
     
     bool lp = (modeVol & 0x10) != 0;
@@ -338,15 +319,15 @@ int16_t SID::applyMultiFilter_Full(int32_t sum) {
     if (filter.hp > 32767) filter.hp = 32767;
     if (filter.hp < -32768) filter.hp = -32768;
     
-    int64_t bp_increment = ((int64_t)filter.hp * (int64_t)f) >> 14;
+    int32_t bp_increment = (filter.hp * f) >> 14;     // v3: 32 bit, nessun overflow
     if (bp_increment > 8192) bp_increment = 8192;
     if (bp_increment < -8192) bp_increment = -8192;
-    filter.vbp += (int32_t)bp_increment;
+    filter.vbp += bp_increment;
     
-    int64_t lp_increment = ((int64_t)filter.vbp * (int64_t)f) >> 14;
+    int32_t lp_increment = (filter.vbp * f) >> 14;
     if (lp_increment > 8192) lp_increment = 8192;
     if (lp_increment < -8192) lp_increment = -8192;
-    filter.vlp += (int32_t)lp_increment;
+    filter.vlp += lp_increment;
     
     int32_t output = 0;
     if (lp) output += filter.vlp >> 3;
@@ -369,7 +350,7 @@ int16_t SID::applyMultiFilter_Full(int32_t sum) {
 }
 
 // VERSIONE BALANCED (32-bit math)
-int16_t SID::applyMultiFilter_Balanced(int32_t sum) {
+HOT int16_t SID::applyMultiFilter_Balanced(int32_t sum) {
     uint8_t filtMask = resFilt & 0x0F;
     
     bool lp = (modeVol & 0x10) != 0;
@@ -424,7 +405,7 @@ int16_t SID::applyMultiFilter_Balanced(int32_t sum) {
 }
 
 // VERSIONE FAST (single-pass lowpass)
-int16_t SID::applyFilter_Fast(int32_t sum) {
+HOT int16_t SID::applyFilter_Fast(int32_t sum) {
     // Filtro semplice single-pole lowpass
     static int32_t lp_state = 0;
     
@@ -447,7 +428,7 @@ int16_t SID::applyFilter_Fast(int32_t sum) {
 // ============================================
 
 // VERSIONE NORMALE
-void SID::updateADSR(int i) {
+HOT void SID::updateADSR(int i) {
     Voice& vv = v[i];
     uint8_t A = (vv.ad >> 4) & 0x0F;
     uint8_t D = (vv.ad >> 0) & 0x0F;
@@ -458,9 +439,9 @@ void SID::updateADSR(int i) {
     
     uint16_t rate_period = 1;
     switch (vv.envState) {
-        case 0: rate_period = RATE_PERIODS[A] / 100; break;
-        case 1: rate_period = RATE_PERIODS[D] / 50; break;
-        case 3: rate_period = RATE_PERIODS[R] / 50; break;
+        case 0: rate_period = atkPeriod[A]; break;
+        case 1: rate_period = decRelPeriod[D]; break;
+        case 3: rate_period = decRelPeriod[R]; break;
     }
     
     if (++vv.rate_counter < rate_period) return;
@@ -498,7 +479,7 @@ void SID::updateADSR(int i) {
 }
 
 // VERSIONE FAST (early exit su sustain)
-void SID::updateADSR_Fast(int i) {
+HOT void SID::updateADSR_Fast(int i) {
     Voice& vv = v[i];
     
     // early exit se in sustain stabile
@@ -513,7 +494,7 @@ void SID::updateADSR_Fast(int i) {
 }
 
 // RENDERING VOICE (usa ADSR appropriato)
-int16_t SID::renderVoice(int i, int16_t modTri, bool modMSBRise) {
+HOT int16_t SID::renderVoice(int i, int16_t modTri, bool modMSBRise) {
     Voice& vv = v[i];
     
     if ((vv.ctrl & 0xF0) == 0) return 0;
@@ -560,21 +541,22 @@ int16_t SID::renderVoice(int i, int16_t modTri, bool modMSBRise) {
 
 // medoti comuni
 
-void SID::recalcPhaseInc(int i) {
+HOT void SID::recalcPhaseInc(int i) {
     uint64_t temp = (uint64_t)v[i].freqReg * PHASE_K;
     v[i].inc = (uint32_t)(temp >> 16);
 }
 
 void SID::updateFilterCoeff() {
     uint16_t fc = ((uint16_t)fcLo & 0x07) | ((uint16_t)fcHi << 3);
-    float f = 30.0f + (12000.0f - 30.0f) * (float)fc / 2047.0f;
-    float w = 2.0f * 3.14159265f * f / (float)sampleRate;
-    if (w > 1.5f) w = 1.5f;
-    if (w < 0.01f) w = 0.01f;
-    filter_w = (uint16_t)(w * 16384.0f);
+    // v3: intero (prima float software): w = 2*pi*f/fs, f = 30 + 11970*fc/2047, filter_w = w*16384
+    uint64_t num = (uint64_t)102944u * (30u * 2047u + 11970u * (uint32_t)fc);   // 2*pi*16384 ~ 102944
+    uint32_t w = (uint32_t)(num / ((uint64_t)2047u * sampleRate));
+    if (w > 24576) w = 24576;     // 1.5
+    if (w < 163)   w = 163;       // 0.01
+    filter_w = (uint16_t)w;
 }
 
-void SID::syncFromSharedRegs() {
+HOT void SID::syncFromSharedRegs() {
     uint32_t changed = sid_get_and_clear_changed();
     if (!changed) return;
     
@@ -648,7 +630,7 @@ inline uint16_t SID::pulseWave(uint32_t ph, uint16_t pw) const {
     return (x < (pw & 0x0FFF)) ? 4095 : 0;
 }
 
-uint16_t SID::noiseWave(Voice& vv) const {
+HOT uint16_t SID::noiseWave(Voice& vv) const {
     uint32_t b22 = (vv.lfsr >> 22) & 1;
     uint32_t b17 = (vv.lfsr >> 17) & 1;
     uint32_t fb = b22 ^ b17;
@@ -670,7 +652,7 @@ uint16_t SID::noiseWave(Voice& vv) const {
     return out & 0x0FFF;
 }
 
-uint16_t SID::combinedWave(uint32_t ph, uint16_t pw, uint8_t ctrl) const {
+HOT uint16_t SID::combinedWave(uint32_t ph, uint16_t pw, uint8_t ctrl) const {
     bool useTri = (ctrl & 0x10) != 0;
     bool useSaw = (ctrl & 0x20) != 0;
     bool usePul = (ctrl & 0x40) != 0;
@@ -700,20 +682,14 @@ uint16_t SID::combinedWave(uint32_t ph, uint16_t pw, uint8_t ctrl) const {
         if (useTri) sum += triWave(ph);
         if (useSaw) sum += sawWave(ph);
         if (usePul) sum += pulseWave(ph, pw);
-        result = sum / waveCount;
+        result = (waveCount == 2) ? (sum >> 1) : (waveCount == 3) ? (uint16_t)(((uint32_t)sum * 21846u) >> 16) : (sum >> 2);
     }
     
     return result & 0x0FFF;
 }
 
 inline int16_t SID::waveToDac(uint16_t wave) const {
-    uint16_t index = wave;
-    uint32_t dac_value = DAC_TABLE[index];
-    int32_t scaled = (int32_t)(dac_value >> 2);
-    scaled -= 16384;
-    if (scaled > 32767) scaled = 32767;
-    if (scaled < -32768) scaled = -32768;
-    return (int16_t)scaled;
+    return dacLut[wave & 0x0FFF];   // v3: tabella gia' scalata e saturata
 }
 
 inline int16_t SID::applyAntiAliasing(int16_t input) {

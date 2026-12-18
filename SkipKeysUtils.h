@@ -34,6 +34,7 @@ extern const uint8_t SKIP_SEQUENCE_LENGTH;
 
 // Variabili di stato
 extern volatile bool skipSequenceActive;
+extern volatile bool skipSequenceEnabled;   // false in BASIC: SKIP serve solo per il menu dischi (FIRE+SKIP)
 extern volatile uint8_t skipSequenceIndex;
 extern volatile uint32_t skipSequenceTimer;
 extern volatile bool skipKeyPressed;

@@ -73,6 +73,7 @@
 #include "CIA1.h"
 #include "CIA2.h"
 #include "SID.h"
+#include "D64Drive.h"
 #include <stdint.h>
 #include <string.h>
 #include <Arduino.h>
@@ -510,7 +511,7 @@ void cpu::initOpcodeTable() {
     // versione precedente): un vero 6502 si bloccherebbe per sempre,
     // qui si preferisce non rischiare di appendere l'intero firmware
     // se un bug altrove esegue per errore un opcode JAM.
-    opcodeTable[0x02] = &cpu::op_nop;
+    opcodeTable[0x02] = &cpu::op_hosttrap;   // JAM: NOP, tranne ai trap del drive D64
     opcodeTable[0x12] = &cpu::op_nop;
     opcodeTable[0x22] = &cpu::op_nop;
     opcodeTable[0x32] = &cpu::op_nop;
@@ -616,7 +617,7 @@ inline uint8_t cpu::pull8() {
 // nel budget del loop di esecuzione, vedi fix #2 in testa al file)
 // ============================================================================
 
-void cpu::nmi() {
+HOT void cpu::nmi() {
     push16(pc);    
     push8((cpustatus & ~FLAG_BREAK) | FLAG_CONSTANT);    
     setinterrupt();    
@@ -624,7 +625,7 @@ void cpu::nmi() {
     clockgoal6502 -= 7;
 }
 
-void cpu::irq() {
+HOT void cpu::irq() {
     if (cpustatus & FLAG_INTERRUPT) {
         return;
     }
@@ -640,7 +641,7 @@ void cpu::irq() {
 // MAIN CPU EXECUTION LOOP (ULTRA OTTIMIZZATO)
 // ============================================================================
 
-int cpu::execCPU(int tickcount) {
+HOT int cpu::execCPU(int tickcount) {
     clockgoal6502 = tickcount;
     int realtickcount = 0;
 
@@ -679,7 +680,7 @@ int cpu::execCPU(int tickcount) {
         // (vedi fix #4 in testa al file).
         extraCyclesAccum = 0;
 
-        opcode = mem_read(pc++);
+        opcode = mem_fetch(pc++);
         cpustatus |= FLAG_CONSTANT;
         (this->*opcodeTable[opcode])();
         
@@ -700,27 +701,27 @@ int cpu::execCPU(int tickcount) {
 // ISTRUZIONI FUSE: LDA (Load Accumulator)
 // ============================================================================
 
-void cpu::op_lda_imm() {
+HOT void cpu::op_lda_imm() {
     a = mem_read(pc++);
     zerocalc(a);
     signcalc(a);
 }
 
-void cpu::op_lda_zp() {
+HOT void cpu::op_lda_zp() {
     uint16_t addr = mem_read(pc++);
     a = mem_read(addr);
     zerocalc(a);
     signcalc(a);
 }
 
-void cpu::op_lda_zpx() {
+HOT void cpu::op_lda_zpx() {
     uint16_t addr = (mem_read(pc++) + x) & 0xFF;
     a = mem_read(addr);
     zerocalc(a);
     signcalc(a);
 }
 
-void cpu::op_lda_abs() {
+HOT void cpu::op_lda_abs() {
     uint16_t addr = mem_read(pc) | (mem_read(pc + 1) << 8);
     pc += 2;
     a = mem_read(addr);
@@ -728,7 +729,7 @@ void cpu::op_lda_abs() {
     signcalc(a);
 }
 
-void cpu::op_lda_absx() {
+HOT void cpu::op_lda_absx() {
     uint16_t base = mem_read(pc) | (mem_read(pc + 1) << 8);
     pc += 2;
     uint16_t addr = base + x;
@@ -738,7 +739,7 @@ void cpu::op_lda_absx() {
     signcalc(a);
 }
 
-void cpu::op_lda_absy() {
+HOT void cpu::op_lda_absy() {
     uint16_t base = mem_read(pc) | (mem_read(pc + 1) << 8);
     pc += 2;
     uint16_t addr = base + y;
@@ -748,7 +749,7 @@ void cpu::op_lda_absy() {
     signcalc(a);
 }
 
-void cpu::op_lda_indx() {
+HOT void cpu::op_lda_indx() {
     uint16_t zp = (mem_read(pc++) + x) & 0xFF;
     uint16_t addr = mem_read(zp) | (mem_read((zp + 1) & 0xFF) << 8);
     a = mem_read(addr);
@@ -756,7 +757,7 @@ void cpu::op_lda_indx() {
     signcalc(a);
 }
 
-void cpu::op_lda_indy() {
+HOT void cpu::op_lda_indy() {
     uint16_t zp = mem_read(pc++);
     uint16_t base = mem_read(zp) | (mem_read((zp + 1) & 0xFF) << 8);
     uint16_t addr = base + y;
@@ -770,27 +771,27 @@ void cpu::op_lda_indy() {
 // ISTRUZIONI FUSE: LDX (Load X Register)
 // ============================================================================
 
-void cpu::op_ldx_imm() {
+HOT void cpu::op_ldx_imm() {
     x = mem_read(pc++);
     zerocalc(x);
     signcalc(x);
 }
 
-void cpu::op_ldx_zp() {
+HOT void cpu::op_ldx_zp() {
     uint16_t addr = mem_read(pc++);
     x = mem_read(addr);
     zerocalc(x);
     signcalc(x);
 }
 
-void cpu::op_ldx_zpy() {
+HOT void cpu::op_ldx_zpy() {
     uint16_t addr = (mem_read(pc++) + y) & 0xFF;
     x = mem_read(addr);
     zerocalc(x);
     signcalc(x);
 }
 
-void cpu::op_ldx_abs() {
+HOT void cpu::op_ldx_abs() {
     uint16_t addr = mem_read(pc) | (mem_read(pc + 1) << 8);
     pc += 2;
     x = mem_read(addr);
@@ -798,7 +799,7 @@ void cpu::op_ldx_abs() {
     signcalc(x);
 }
 
-void cpu::op_ldx_absy() {
+HOT void cpu::op_ldx_absy() {
     uint16_t base = mem_read(pc) | (mem_read(pc + 1) << 8);
     pc += 2;
     uint16_t addr = base + y;
@@ -812,27 +813,27 @@ void cpu::op_ldx_absy() {
 // ISTRUZIONI FUSE: LDY (Load Y Register)
 // ============================================================================
 
-void cpu::op_ldy_imm() {
+HOT void cpu::op_ldy_imm() {
     y = mem_read(pc++);
     zerocalc(y);
     signcalc(y);
 }
 
-void cpu::op_ldy_zp() {
+HOT void cpu::op_ldy_zp() {
     uint16_t addr = mem_read(pc++);
     y = mem_read(addr);
     zerocalc(y);
     signcalc(y);
 }
 
-void cpu::op_ldy_zpx() {
+HOT void cpu::op_ldy_zpx() {
     uint16_t addr = (mem_read(pc++) + x) & 0xFF;
     y = mem_read(addr);
     zerocalc(y);
     signcalc(y);
 }
 
-void cpu::op_ldy_abs() {
+HOT void cpu::op_ldy_abs() {
     uint16_t addr = mem_read(pc) | (mem_read(pc + 1) << 8);
     pc += 2;
     y = mem_read(addr);
@@ -840,7 +841,7 @@ void cpu::op_ldy_abs() {
     signcalc(y);
 }
 
-void cpu::op_ldy_absx() {
+HOT void cpu::op_ldy_absx() {
     uint16_t base = mem_read(pc) | (mem_read(pc + 1) << 8);
     pc += 2;
     uint16_t addr = base + x;
@@ -854,41 +855,41 @@ void cpu::op_ldy_absx() {
 // ISTRUZIONI FUSE: STA (Store Accumulator) - nessuna penalità di pagina
 // ============================================================================
 
-void cpu::op_sta_zp() {
+HOT void cpu::op_sta_zp() {
     uint16_t addr = mem_read(pc++);
     mem_write(addr, a);
 }
 
-void cpu::op_sta_zpx() {
+HOT void cpu::op_sta_zpx() {
     uint16_t addr = (mem_read(pc++) + x) & 0xFF;
     mem_write(addr, a);
 }
 
-void cpu::op_sta_abs() {
+HOT void cpu::op_sta_abs() {
     uint16_t addr = mem_read(pc) | (mem_read(pc + 1) << 8);
     pc += 2;
     mem_write(addr, a);
 }
 
-void cpu::op_sta_absx() {
+HOT void cpu::op_sta_absx() {
     uint16_t addr = (mem_read(pc) | (mem_read(pc + 1) << 8)) + x;
     pc += 2;
     mem_write(addr, a);
 }
 
-void cpu::op_sta_absy() {
+HOT void cpu::op_sta_absy() {
     uint16_t addr = (mem_read(pc) | (mem_read(pc + 1) << 8)) + y;
     pc += 2;
     mem_write(addr, a);
 }
 
-void cpu::op_sta_indx() {
+HOT void cpu::op_sta_indx() {
     uint16_t zp = (mem_read(pc++) + x) & 0xFF;
     uint16_t addr = mem_read(zp) | (mem_read((zp + 1) & 0xFF) << 8);
     mem_write(addr, a);
 }
 
-void cpu::op_sta_indy() {
+HOT void cpu::op_sta_indy() {
     uint16_t zp = mem_read(pc++);
     uint16_t addr = (mem_read(zp) | (mem_read((zp + 1) & 0xFF) << 8)) + y;
     mem_write(addr, a);
@@ -898,17 +899,17 @@ void cpu::op_sta_indy() {
 // ISTRUZIONI FUSE: STX (Store X Register)
 // ============================================================================
 
-void cpu::op_stx_zp() {
+HOT void cpu::op_stx_zp() {
     uint16_t addr = mem_read(pc++);
     mem_write(addr, x);
 }
 
-void cpu::op_stx_zpy() {
+HOT void cpu::op_stx_zpy() {
     uint16_t addr = (mem_read(pc++) + y) & 0xFF;
     mem_write(addr, x);
 }
 
-void cpu::op_stx_abs() {
+HOT void cpu::op_stx_abs() {
     uint16_t addr = mem_read(pc) | (mem_read(pc + 1) << 8);
     pc += 2;
     mem_write(addr, x);
@@ -918,17 +919,17 @@ void cpu::op_stx_abs() {
 // ISTRUZIONI FUSE: STY (Store Y Register)
 // ============================================================================
 
-void cpu::op_sty_zp() {
+HOT void cpu::op_sty_zp() {
     uint16_t addr = mem_read(pc++);
     mem_write(addr, y);
 }
 
-void cpu::op_sty_zpx() {
+HOT void cpu::op_sty_zpx() {
     uint16_t addr = (mem_read(pc++) + x) & 0xFF;
     mem_write(addr, y);
 }
 
-void cpu::op_sty_abs() {
+HOT void cpu::op_sty_abs() {
     uint16_t addr = mem_read(pc) | (mem_read(pc + 1) << 8);
     pc += 2;
     mem_write(addr, y);
@@ -938,7 +939,7 @@ void cpu::op_sty_abs() {
 // ISTRUZIONI FUSE: ADC (Add with Carry) - BCD mantenuto (6510 vero)
 // ============================================================================
 
-void cpu::op_adc_imm() {
+HOT void cpu::op_adc_imm() {
     uint8_t value = mem_read(pc++);
     if (cpustatus & FLAG_DECIMAL) {
         uint16_t tmp = (a & 0x0F) + (value & 0x0F) + (cpustatus & FLAG_CARRY);
@@ -960,7 +961,7 @@ void cpu::op_adc_imm() {
     }
 }
 
-void cpu::op_adc_zp() {
+HOT void cpu::op_adc_zp() {
     uint16_t addr = mem_read(pc++);
     uint8_t value = mem_read(addr);
     if (cpustatus & FLAG_DECIMAL) {
@@ -983,7 +984,7 @@ void cpu::op_adc_zp() {
     }
 }
 
-void cpu::op_adc_zpx() {
+HOT void cpu::op_adc_zpx() {
     uint16_t addr = (mem_read(pc++) + x) & 0xFF;
     uint8_t value = mem_read(addr);
     if (cpustatus & FLAG_DECIMAL) {
@@ -1006,7 +1007,7 @@ void cpu::op_adc_zpx() {
     }
 }
 
-void cpu::op_adc_abs() {
+HOT void cpu::op_adc_abs() {
     uint16_t addr = mem_read(pc) | (mem_read(pc + 1) << 8);
     pc += 2;
     uint8_t value = mem_read(addr);
@@ -1030,7 +1031,7 @@ void cpu::op_adc_abs() {
     }
 }
 
-void cpu::op_adc_absx() {
+HOT void cpu::op_adc_absx() {
     uint16_t base = mem_read(pc) | (mem_read(pc + 1) << 8);
     pc += 2;
     uint16_t addr = base + x;
@@ -1056,7 +1057,7 @@ void cpu::op_adc_absx() {
     }
 }
 
-void cpu::op_adc_absy() {
+HOT void cpu::op_adc_absy() {
     uint16_t base = mem_read(pc) | (mem_read(pc + 1) << 8);
     pc += 2;
     uint16_t addr = base + y;
@@ -1082,7 +1083,7 @@ void cpu::op_adc_absy() {
     }
 }
 
-void cpu::op_adc_indx() {
+HOT void cpu::op_adc_indx() {
     uint16_t zp = (mem_read(pc++) + x) & 0xFF;
     uint16_t addr = mem_read(zp) | (mem_read((zp + 1) & 0xFF) << 8);
     uint8_t value = mem_read(addr);
@@ -1106,7 +1107,7 @@ void cpu::op_adc_indx() {
     }
 }
 
-void cpu::op_adc_indy() {
+HOT void cpu::op_adc_indy() {
     uint16_t zp = mem_read(pc++);
     uint16_t base = mem_read(zp) | (mem_read((zp + 1) & 0xFF) << 8);
     uint16_t addr = base + y;
@@ -1141,7 +1142,7 @@ void cpu::op_adc_indy() {
 // è un caso a parte, non indirizzato da questo fix.
 // ============================================================================
 
-void cpu::op_sbc_imm() {
+HOT void cpu::op_sbc_imm() {
     uint8_t value = mem_read(pc++);
     if (cpustatus & FLAG_DECIMAL) {
         uint16_t tmp = (a & 0x0F) - (value & 0x0F) - ((cpustatus & FLAG_CARRY) ? 0 : 1);
@@ -1163,7 +1164,7 @@ void cpu::op_sbc_imm() {
     }
 }
 
-void cpu::op_sbc_zp() {
+HOT void cpu::op_sbc_zp() {
     uint16_t addr = mem_read(pc++);
     uint8_t value = mem_read(addr);
     if (cpustatus & FLAG_DECIMAL) {
@@ -1186,7 +1187,7 @@ void cpu::op_sbc_zp() {
     }
 }
 
-void cpu::op_sbc_zpx() {
+HOT void cpu::op_sbc_zpx() {
     uint16_t addr = (mem_read(pc++) + x) & 0xFF;
     uint8_t value = mem_read(addr);
     if (cpustatus & FLAG_DECIMAL) {
@@ -1209,7 +1210,7 @@ void cpu::op_sbc_zpx() {
     }
 }
 
-void cpu::op_sbc_abs() {
+HOT void cpu::op_sbc_abs() {
     uint16_t addr = mem_read(pc) | (mem_read(pc + 1) << 8);
     pc += 2;
     uint8_t value = mem_read(addr);
@@ -1233,7 +1234,7 @@ void cpu::op_sbc_abs() {
     }
 }
 
-void cpu::op_sbc_absx() {
+HOT void cpu::op_sbc_absx() {
     uint16_t base = mem_read(pc) | (mem_read(pc + 1) << 8);
     pc += 2;
     uint16_t addr = base + x;
@@ -1259,7 +1260,7 @@ void cpu::op_sbc_absx() {
     }
 }
 
-void cpu::op_sbc_absy() {
+HOT void cpu::op_sbc_absy() {
     uint16_t base = mem_read(pc) | (mem_read(pc + 1) << 8);
     pc += 2;
     uint16_t addr = base + y;
@@ -1285,7 +1286,7 @@ void cpu::op_sbc_absy() {
     }
 }
 
-void cpu::op_sbc_indx() {
+HOT void cpu::op_sbc_indx() {
     uint16_t zp = (mem_read(pc++) + x) & 0xFF;
     uint16_t addr = mem_read(zp) | (mem_read((zp + 1) & 0xFF) << 8);
     uint8_t value = mem_read(addr);
@@ -1309,7 +1310,7 @@ void cpu::op_sbc_indx() {
     }
 }
 
-void cpu::op_sbc_indy() {
+HOT void cpu::op_sbc_indy() {
     uint16_t zp = mem_read(pc++);
     uint16_t base = mem_read(zp) | (mem_read((zp + 1) & 0xFF) << 8);
     uint16_t addr = base + y;
@@ -1339,27 +1340,27 @@ void cpu::op_sbc_indy() {
 // ISTRUZIONI FUSE: AND (Logical AND)
 // ============================================================================
 
-void cpu::op_and_imm() {
+HOT void cpu::op_and_imm() {
     a &= mem_read(pc++);
     zerocalc(a);
     signcalc(a);
 }
 
-void cpu::op_and_zp() {
+HOT void cpu::op_and_zp() {
     uint16_t addr = mem_read(pc++);
     a &= mem_read(addr);
     zerocalc(a);
     signcalc(a);
 }
 
-void cpu::op_and_zpx() {
+HOT void cpu::op_and_zpx() {
     uint16_t addr = (mem_read(pc++) + x) & 0xFF;
     a &= mem_read(addr);
     zerocalc(a);
     signcalc(a);
 }
 
-void cpu::op_and_abs() {
+HOT void cpu::op_and_abs() {
     uint16_t addr = mem_read(pc) | (mem_read(pc + 1) << 8);
     pc += 2;
     a &= mem_read(addr);
@@ -1367,7 +1368,7 @@ void cpu::op_and_abs() {
     signcalc(a);
 }
 
-void cpu::op_and_absx() {
+HOT void cpu::op_and_absx() {
     uint16_t base = mem_read(pc) | (mem_read(pc + 1) << 8);
     pc += 2;
     uint16_t addr = base + x;
@@ -1377,7 +1378,7 @@ void cpu::op_and_absx() {
     signcalc(a);
 }
 
-void cpu::op_and_absy() {
+HOT void cpu::op_and_absy() {
     uint16_t base = mem_read(pc) | (mem_read(pc + 1) << 8);
     pc += 2;
     uint16_t addr = base + y;
@@ -1387,7 +1388,7 @@ void cpu::op_and_absy() {
     signcalc(a);
 }
 
-void cpu::op_and_indx() {
+HOT void cpu::op_and_indx() {
     uint16_t zp = (mem_read(pc++) + x) & 0xFF;
     uint16_t addr = mem_read(zp) | (mem_read((zp + 1) & 0xFF) << 8);
     a &= mem_read(addr);
@@ -1395,7 +1396,7 @@ void cpu::op_and_indx() {
     signcalc(a);
 }
 
-void cpu::op_and_indy() {
+HOT void cpu::op_and_indy() {
     uint16_t zp = mem_read(pc++);
     uint16_t base = mem_read(zp) | (mem_read((zp + 1) & 0xFF) << 8);
     uint16_t addr = base + y;
@@ -1409,27 +1410,27 @@ void cpu::op_and_indy() {
 // ISTRUZIONI FUSE: ORA (Logical OR)
 // ============================================================================
 
-void cpu::op_ora_imm() {
+HOT void cpu::op_ora_imm() {
     a |= mem_read(pc++);
     zerocalc(a);
     signcalc(a);
 }
 
-void cpu::op_ora_zp() {
+HOT void cpu::op_ora_zp() {
     uint16_t addr = mem_read(pc++);
     a |= mem_read(addr);
     zerocalc(a);
     signcalc(a);
 }
 
-void cpu::op_ora_zpx() {
+HOT void cpu::op_ora_zpx() {
     uint16_t addr = (mem_read(pc++) + x) & 0xFF;
     a |= mem_read(addr);
     zerocalc(a);
     signcalc(a);
 }
 
-void cpu::op_ora_abs() {
+HOT void cpu::op_ora_abs() {
     uint16_t addr = mem_read(pc) | (mem_read(pc + 1) << 8);
     pc += 2;
     a |= mem_read(addr);
@@ -1437,7 +1438,7 @@ void cpu::op_ora_abs() {
     signcalc(a);
 }
 
-void cpu::op_ora_absx() {
+HOT void cpu::op_ora_absx() {
     uint16_t base = mem_read(pc) | (mem_read(pc + 1) << 8);
     pc += 2;
     uint16_t addr = base + x;
@@ -1447,7 +1448,7 @@ void cpu::op_ora_absx() {
     signcalc(a);
 }
 
-void cpu::op_ora_absy() {
+HOT void cpu::op_ora_absy() {
     uint16_t base = mem_read(pc) | (mem_read(pc + 1) << 8);
     pc += 2;
     uint16_t addr = base + y;
@@ -1457,7 +1458,7 @@ void cpu::op_ora_absy() {
     signcalc(a);
 }
 
-void cpu::op_ora_indx() {
+HOT void cpu::op_ora_indx() {
     uint16_t zp = (mem_read(pc++) + x) & 0xFF;
     uint16_t addr = mem_read(zp) | (mem_read((zp + 1) & 0xFF) << 8);
     a |= mem_read(addr);
@@ -1465,7 +1466,7 @@ void cpu::op_ora_indx() {
     signcalc(a);
 }
 
-void cpu::op_ora_indy() {
+HOT void cpu::op_ora_indy() {
     uint16_t zp = mem_read(pc++);
     uint16_t base = mem_read(zp) | (mem_read((zp + 1) & 0xFF) << 8);
     uint16_t addr = base + y;
@@ -1479,27 +1480,27 @@ void cpu::op_ora_indy() {
 // ISTRUZIONI FUSE: EOR (Logical XOR)
 // ============================================================================
 
-void cpu::op_eor_imm() {
+HOT void cpu::op_eor_imm() {
     a ^= mem_read(pc++);
     zerocalc(a);
     signcalc(a);
 }
 
-void cpu::op_eor_zp() {
+HOT void cpu::op_eor_zp() {
     uint16_t addr = mem_read(pc++);
     a ^= mem_read(addr);
     zerocalc(a);
     signcalc(a);
 }
 
-void cpu::op_eor_zpx() {
+HOT void cpu::op_eor_zpx() {
     uint16_t addr = (mem_read(pc++) + x) & 0xFF;
     a ^= mem_read(addr);
     zerocalc(a);
     signcalc(a);
 }
 
-void cpu::op_eor_abs() {
+HOT void cpu::op_eor_abs() {
     uint16_t addr = mem_read(pc) | (mem_read(pc + 1) << 8);
     pc += 2;
     a ^= mem_read(addr);
@@ -1507,7 +1508,7 @@ void cpu::op_eor_abs() {
     signcalc(a);
 }
 
-void cpu::op_eor_absx() {
+HOT void cpu::op_eor_absx() {
     uint16_t base = mem_read(pc) | (mem_read(pc + 1) << 8);
     pc += 2;
     uint16_t addr = base + x;
@@ -1517,7 +1518,7 @@ void cpu::op_eor_absx() {
     signcalc(a);
 }
 
-void cpu::op_eor_absy() {
+HOT void cpu::op_eor_absy() {
     uint16_t base = mem_read(pc) | (mem_read(pc + 1) << 8);
     pc += 2;
     uint16_t addr = base + y;
@@ -1527,7 +1528,7 @@ void cpu::op_eor_absy() {
     signcalc(a);
 }
 
-void cpu::op_eor_indx() {
+HOT void cpu::op_eor_indx() {
     uint16_t zp = (mem_read(pc++) + x) & 0xFF;
     uint16_t addr = mem_read(zp) | (mem_read((zp + 1) & 0xFF) << 8);
     a ^= mem_read(addr);
@@ -1535,7 +1536,7 @@ void cpu::op_eor_indx() {
     signcalc(a);
 }
 
-void cpu::op_eor_indy() {
+HOT void cpu::op_eor_indy() {
     uint16_t zp = mem_read(pc++);
     uint16_t base = mem_read(zp) | (mem_read((zp + 1) & 0xFF) << 8);
     uint16_t addr = base + y;
@@ -1549,7 +1550,7 @@ void cpu::op_eor_indy() {
 // ISTRUZIONI FUSE: CMP (Compare Accumulator)
 // ============================================================================
 
-void cpu::op_cmp_imm() {
+HOT void cpu::op_cmp_imm() {
     uint8_t value = mem_read(pc++);
     uint16_t result = (uint16_t)a - value;
     if (a >= value) setcarry(); else clearcarry();
@@ -1557,7 +1558,7 @@ void cpu::op_cmp_imm() {
     signcalc(result);
 }
 
-void cpu::op_cmp_zp() {
+HOT void cpu::op_cmp_zp() {
     uint16_t addr = mem_read(pc++);
     uint8_t value = mem_read(addr);
     uint16_t result = (uint16_t)a - value;
@@ -1566,7 +1567,7 @@ void cpu::op_cmp_zp() {
     signcalc(result);
 }
 
-void cpu::op_cmp_zpx() {
+HOT void cpu::op_cmp_zpx() {
     uint16_t addr = (mem_read(pc++) + x) & 0xFF;
     uint8_t value = mem_read(addr);
     uint16_t result = (uint16_t)a - value;
@@ -1575,7 +1576,7 @@ void cpu::op_cmp_zpx() {
     signcalc(result);
 }
 
-void cpu::op_cmp_abs() {
+HOT void cpu::op_cmp_abs() {
     uint16_t addr = mem_read(pc) | (mem_read(pc + 1) << 8);
     pc += 2;
     uint8_t value = mem_read(addr);
@@ -1585,7 +1586,7 @@ void cpu::op_cmp_abs() {
     signcalc(result);
 }
 
-void cpu::op_cmp_absx() {
+HOT void cpu::op_cmp_absx() {
     uint16_t base = mem_read(pc) | (mem_read(pc + 1) << 8);
     pc += 2;
     uint16_t addr = base + x;
@@ -1597,7 +1598,7 @@ void cpu::op_cmp_absx() {
     signcalc(result);
 }
 
-void cpu::op_cmp_absy() {
+HOT void cpu::op_cmp_absy() {
     uint16_t base = mem_read(pc) | (mem_read(pc + 1) << 8);
     pc += 2;
     uint16_t addr = base + y;
@@ -1609,7 +1610,7 @@ void cpu::op_cmp_absy() {
     signcalc(result);
 }
 
-void cpu::op_cmp_indx() {
+HOT void cpu::op_cmp_indx() {
     uint16_t zp = (mem_read(pc++) + x) & 0xFF;
     uint16_t addr = mem_read(zp) | (mem_read((zp + 1) & 0xFF) << 8);
     uint8_t value = mem_read(addr);
@@ -1619,7 +1620,7 @@ void cpu::op_cmp_indx() {
     signcalc(result);
 }
 
-void cpu::op_cmp_indy() {
+HOT void cpu::op_cmp_indy() {
     uint16_t zp = mem_read(pc++);
     uint16_t base = mem_read(zp) | (mem_read((zp + 1) & 0xFF) << 8);
     uint16_t addr = base + y;
@@ -1636,7 +1637,7 @@ void cpu::op_cmp_indy() {
 // nessuna penalità di pagina applicabile.
 // ============================================================================
 
-void cpu::op_cpx_imm() {
+HOT void cpu::op_cpx_imm() {
     uint8_t value = mem_read(pc++);
     uint16_t result = (uint16_t)x - value;
     if (x >= value) setcarry(); else clearcarry();
@@ -1644,7 +1645,7 @@ void cpu::op_cpx_imm() {
     signcalc(result);
 }
 
-void cpu::op_cpx_zp() {
+HOT void cpu::op_cpx_zp() {
     uint16_t addr = mem_read(pc++);
     uint8_t value = mem_read(addr);
     uint16_t result = (uint16_t)x - value;
@@ -1653,7 +1654,7 @@ void cpu::op_cpx_zp() {
     signcalc(result);
 }
 
-void cpu::op_cpx_abs() {
+HOT void cpu::op_cpx_abs() {
     uint16_t addr = mem_read(pc) | (mem_read(pc + 1) << 8);
     pc += 2;
     uint8_t value = mem_read(addr);
@@ -1663,7 +1664,7 @@ void cpu::op_cpx_abs() {
     signcalc(result);
 }
 
-void cpu::op_cpy_imm() {
+HOT void cpu::op_cpy_imm() {
     uint8_t value = mem_read(pc++);
     uint16_t result = (uint16_t)y - value;
     if (y >= value) setcarry(); else clearcarry();
@@ -1671,7 +1672,7 @@ void cpu::op_cpy_imm() {
     signcalc(result);
 }
 
-void cpu::op_cpy_zp() {
+HOT void cpu::op_cpy_zp() {
     uint16_t addr = mem_read(pc++);
     uint8_t value = mem_read(addr);
     uint16_t result = (uint16_t)y - value;
@@ -1680,7 +1681,7 @@ void cpu::op_cpy_zp() {
     signcalc(result);
 }
 
-void cpu::op_cpy_abs() {
+HOT void cpu::op_cpy_abs() {
     uint16_t addr = mem_read(pc) | (mem_read(pc + 1) << 8);
     pc += 2;
     uint8_t value = mem_read(addr);
@@ -1694,7 +1695,7 @@ void cpu::op_cpy_abs() {
 // ISTRUZIONI FUSE: BIT (Bit Test)
 // ============================================================================
 
-void cpu::op_bit_zp() {
+HOT void cpu::op_bit_zp() {
     uint16_t addr = mem_read(pc++);
     uint8_t value = mem_read(addr);
     uint16_t result = (uint16_t)a & value;
@@ -1702,7 +1703,7 @@ void cpu::op_bit_zp() {
     cpustatus = (cpustatus & 0x3F) | (value & 0xC0);
 }
 
-void cpu::op_bit_abs() {
+HOT void cpu::op_bit_abs() {
     uint16_t addr = mem_read(pc) | (mem_read(pc + 1) << 8);
     pc += 2;
     uint8_t value = mem_read(addr);
@@ -1715,7 +1716,7 @@ void cpu::op_bit_abs() {
 // ISTRUZIONI FUSE: ASL (Arithmetic Shift Left) - RMW, costo fisso
 // ============================================================================
 
-void cpu::op_asl_acc() {
+HOT void cpu::op_asl_acc() {
     uint16_t result = (uint16_t)a << 1;
     carrycalc(result);
     zerocalc(result);
@@ -1723,27 +1724,27 @@ void cpu::op_asl_acc() {
     a = (uint8_t)(result & 0xFF);
 }
 
-void cpu::op_asl_zp() {
+HOT void cpu::op_asl_zp() {
     uint16_t addr = mem_read(pc++);
     uint8_t value = mem_read(addr);
     uint16_t result = value << 1;
     carrycalc(result);
     zerocalc(result);
     signcalc(result);
-    mem_write(addr, result & 0xFF);
+    mem_write_rmw(addr, value, result & 0xFF);
 }
 
-void cpu::op_asl_zpx() {
+HOT void cpu::op_asl_zpx() {
     uint16_t addr = (mem_read(pc++) + x) & 0xFF;
     uint8_t value = mem_read(addr);
     uint16_t result = value << 1;
     carrycalc(result);
     zerocalc(result);
     signcalc(result);
-    mem_write(addr, result & 0xFF);
+    mem_write_rmw(addr, value, result & 0xFF);
 }
 
-void cpu::op_asl_abs() {
+HOT void cpu::op_asl_abs() {
     uint16_t addr = mem_read(pc) | (mem_read(pc + 1) << 8);
     pc += 2;
     uint8_t value = mem_read(addr);
@@ -1751,10 +1752,10 @@ void cpu::op_asl_abs() {
     carrycalc(result);
     zerocalc(result);
     signcalc(result);
-    mem_write(addr, result & 0xFF);
+    mem_write_rmw(addr, value, result & 0xFF);
 }
 
-void cpu::op_asl_absx() {
+HOT void cpu::op_asl_absx() {
     uint16_t addr = (mem_read(pc) | (mem_read(pc + 1) << 8)) + x;
     pc += 2;
     uint8_t value = mem_read(addr);
@@ -1762,41 +1763,41 @@ void cpu::op_asl_absx() {
     carrycalc(result);
     zerocalc(result);
     signcalc(result);
-    mem_write(addr, result & 0xFF);
+    mem_write_rmw(addr, value, result & 0xFF);
 }
 
 // ============================================================================
 // ISTRUZIONI FUSE: LSR (Logical Shift Right) - RMW, costo fisso
 // ============================================================================
 
-void cpu::op_lsr_acc() {
+HOT void cpu::op_lsr_acc() {
     if (a & 1) setcarry(); else clearcarry();
     a >>= 1;
     zerocalc(a);
     clearsign();
 }
 
-void cpu::op_lsr_zp() {
+HOT void cpu::op_lsr_zp() {
     uint16_t addr = mem_read(pc++);
     uint8_t value = mem_read(addr);
     if (value & 1) setcarry(); else clearcarry();
     uint8_t result = value >> 1;
     zerocalc(result);
     clearsign();
-    mem_write(addr, result);
+    mem_write_rmw(addr, value, result);
 }
 
-void cpu::op_lsr_zpx() {
+HOT void cpu::op_lsr_zpx() {
     uint16_t addr = (mem_read(pc++) + x) & 0xFF;
     uint8_t value = mem_read(addr);
     if (value & 1) setcarry(); else clearcarry();
     uint8_t result = value >> 1;
     zerocalc(result);
     clearsign();
-    mem_write(addr, result);
+    mem_write_rmw(addr, value, result);
 }
 
-void cpu::op_lsr_abs() {
+HOT void cpu::op_lsr_abs() {
     uint16_t addr = mem_read(pc) | (mem_read(pc + 1) << 8);
     pc += 2;
     uint8_t value = mem_read(addr);
@@ -1804,10 +1805,10 @@ void cpu::op_lsr_abs() {
     uint8_t result = value >> 1;
     zerocalc(result);
     clearsign();
-    mem_write(addr, result);
+    mem_write_rmw(addr, value, result);
 }
 
-void cpu::op_lsr_absx() {
+HOT void cpu::op_lsr_absx() {
     uint16_t addr = (mem_read(pc) | (mem_read(pc + 1) << 8)) + x;
     pc += 2;
     uint8_t value = mem_read(addr);
@@ -1815,14 +1816,14 @@ void cpu::op_lsr_absx() {
     uint8_t result = value >> 1;
     zerocalc(result);
     clearsign();
-    mem_write(addr, result);
+    mem_write_rmw(addr, value, result);
 }
 
 // ============================================================================
 // ISTRUZIONI FUSE: ROL (Rotate Left) - RMW, costo fisso
 // ============================================================================
 
-void cpu::op_rol_acc() {
+HOT void cpu::op_rol_acc() {
     uint16_t result = ((uint16_t)a << 1) | (cpustatus & FLAG_CARRY);
     carrycalc(result);
     zerocalc(result);
@@ -1830,27 +1831,27 @@ void cpu::op_rol_acc() {
     a = (uint8_t)(result & 0xFF);
 }
 
-void cpu::op_rol_zp() {
+HOT void cpu::op_rol_zp() {
     uint16_t addr = mem_read(pc++);
     uint8_t value = mem_read(addr);
     uint16_t result = (value << 1) | (cpustatus & FLAG_CARRY);
     carrycalc(result);
     zerocalc(result);
     signcalc(result);
-    mem_write(addr, result & 0xFF);
+    mem_write_rmw(addr, value, result & 0xFF);
 }
 
-void cpu::op_rol_zpx() {
+HOT void cpu::op_rol_zpx() {
     uint16_t addr = (mem_read(pc++) + x) & 0xFF;
     uint8_t value = mem_read(addr);
     uint16_t result = (value << 1) | (cpustatus & FLAG_CARRY);
     carrycalc(result);
     zerocalc(result);
     signcalc(result);
-    mem_write(addr, result & 0xFF);
+    mem_write_rmw(addr, value, result & 0xFF);
 }
 
-void cpu::op_rol_abs() {
+HOT void cpu::op_rol_abs() {
     uint16_t addr = mem_read(pc) | (mem_read(pc + 1) << 8);
     pc += 2;
     uint8_t value = mem_read(addr);
@@ -1858,10 +1859,10 @@ void cpu::op_rol_abs() {
     carrycalc(result);
     zerocalc(result);
     signcalc(result);
-    mem_write(addr, result & 0xFF);
+    mem_write_rmw(addr, value, result & 0xFF);
 }
 
-void cpu::op_rol_absx() {
+HOT void cpu::op_rol_absx() {
     uint16_t addr = (mem_read(pc) | (mem_read(pc + 1) << 8)) + x;
     pc += 2;
     uint8_t value = mem_read(addr);
@@ -1869,14 +1870,14 @@ void cpu::op_rol_absx() {
     carrycalc(result);
     zerocalc(result);
     signcalc(result);
-    mem_write(addr, result & 0xFF);
+    mem_write_rmw(addr, value, result & 0xFF);
 }
 
 // ============================================================================
 // ISTRUZIONI FUSE: ROR (Rotate Right) - RMW, costo fisso
 // ============================================================================
 
-void cpu::op_ror_acc() {
+HOT void cpu::op_ror_acc() {
     uint8_t result = (a >> 1) | ((cpustatus & FLAG_CARRY) << 7);
     if (a & 1) setcarry(); else clearcarry();
     zerocalc(result);
@@ -1884,27 +1885,27 @@ void cpu::op_ror_acc() {
     a = result;
 }
 
-void cpu::op_ror_zp() {
+HOT void cpu::op_ror_zp() {
     uint16_t addr = mem_read(pc++);
     uint8_t value = mem_read(addr);
     uint8_t result = (value >> 1) | ((cpustatus & FLAG_CARRY) << 7);
     if (value & 1) setcarry(); else clearcarry();
     zerocalc(result);
     signcalc(result);
-    mem_write(addr, result);
+    mem_write_rmw(addr, value, result);
 }
 
-void cpu::op_ror_zpx() {
+HOT void cpu::op_ror_zpx() {
     uint16_t addr = (mem_read(pc++) + x) & 0xFF;
     uint8_t value = mem_read(addr);
     uint8_t result = (value >> 1) | ((cpustatus & FLAG_CARRY) << 7);
     if (value & 1) setcarry(); else clearcarry();
     zerocalc(result);
     signcalc(result);
-    mem_write(addr, result);
+    mem_write_rmw(addr, value, result);
 }
 
-void cpu::op_ror_abs() {
+HOT void cpu::op_ror_abs() {
     uint16_t addr = mem_read(pc) | (mem_read(pc + 1) << 8);
     pc += 2;
     uint8_t value = mem_read(addr);
@@ -1912,10 +1913,10 @@ void cpu::op_ror_abs() {
     if (value & 1) setcarry(); else clearcarry();
     zerocalc(result);
     signcalc(result);
-    mem_write(addr, result);
+    mem_write_rmw(addr, value, result);
 }
 
-void cpu::op_ror_absx() {
+HOT void cpu::op_ror_absx() {
     uint16_t addr = (mem_read(pc) | (mem_read(pc + 1) << 8)) + x;
     pc += 2;
     uint8_t value = mem_read(addr);
@@ -1923,100 +1924,100 @@ void cpu::op_ror_absx() {
     if (value & 1) setcarry(); else clearcarry();
     zerocalc(result);
     signcalc(result);
-    mem_write(addr, result);
+    mem_write_rmw(addr, value, result);
 }
 
 // ============================================================================
 // ISTRUZIONI FUSE: INC/DEC (Increment/Decrement Memory) - RMW, costo fisso
 // ============================================================================
 
-void cpu::op_inc_zp() {
+HOT void cpu::op_inc_zp() {
     uint16_t addr = mem_read(pc++);
     uint8_t result = mem_read(addr) + 1;
     zerocalc(result);
     signcalc(result);
-    mem_write(addr, result);
+    mem_write_rmw(addr, (uint8_t)(result - 1), result);
 }
 
-void cpu::op_inc_zpx() {
+HOT void cpu::op_inc_zpx() {
     uint16_t addr = (mem_read(pc++) + x) & 0xFF;
     uint8_t result = mem_read(addr) + 1;
     zerocalc(result);
     signcalc(result);
-    mem_write(addr, result);
+    mem_write_rmw(addr, (uint8_t)(result - 1), result);
 }
 
-void cpu::op_inc_abs() {
+HOT void cpu::op_inc_abs() {
     uint16_t addr = mem_read(pc) | (mem_read(pc + 1) << 8);
     pc += 2;
     uint8_t result = mem_read(addr) + 1;
     zerocalc(result);
     signcalc(result);
-    mem_write(addr, result);
+    mem_write_rmw(addr, (uint8_t)(result - 1), result);
 }
 
-void cpu::op_inc_absx() {
+HOT void cpu::op_inc_absx() {
     uint16_t addr = (mem_read(pc) | (mem_read(pc + 1) << 8)) + x;
     pc += 2;
     uint8_t result = mem_read(addr) + 1;
     zerocalc(result);
     signcalc(result);
-    mem_write(addr, result);
+    mem_write_rmw(addr, (uint8_t)(result - 1), result);
 }
 
-void cpu::op_dec_zp() {
+HOT void cpu::op_dec_zp() {
     uint16_t addr = mem_read(pc++);
     uint8_t result = mem_read(addr) - 1;
     zerocalc(result);
     signcalc(result);
-    mem_write(addr, result);
+    mem_write_rmw(addr, (uint8_t)(result + 1), result);
 }
 
-void cpu::op_dec_zpx() {
+HOT void cpu::op_dec_zpx() {
     uint16_t addr = (mem_read(pc++) + x) & 0xFF;
     uint8_t result = mem_read(addr) - 1;
     zerocalc(result);
     signcalc(result);
-    mem_write(addr, result);
+    mem_write_rmw(addr, (uint8_t)(result + 1), result);
 }
 
-void cpu::op_dec_abs() {
+HOT void cpu::op_dec_abs() {
     uint16_t addr = mem_read(pc) | (mem_read(pc + 1) << 8);
     pc += 2;
     uint8_t result = mem_read(addr) - 1;
     zerocalc(result);
     signcalc(result);
-    mem_write(addr, result);
+    mem_write_rmw(addr, (uint8_t)(result + 1), result);
 }
 
-void cpu::op_dec_absx() {
+HOT void cpu::op_dec_absx() {
     uint16_t addr = (mem_read(pc) | (mem_read(pc + 1) << 8)) + x;
     pc += 2;
     uint8_t result = mem_read(addr) - 1;
     zerocalc(result);
     signcalc(result);
-    mem_write(addr, result);
+    mem_write_rmw(addr, (uint8_t)(result + 1), result);
 }
 
-void cpu::op_inx() {
+HOT void cpu::op_inx() {
     x++;
     zerocalc(x);
     signcalc(x);
 }
 
-void cpu::op_iny() {
+HOT void cpu::op_iny() {
     y++;
     zerocalc(y);
     signcalc(y);
 }
 
-void cpu::op_dex() {
+HOT void cpu::op_dex() {
     x--;
     zerocalc(x);
     signcalc(x);
 }
 
-void cpu::op_dey() {
+HOT void cpu::op_dey() {
     y--;
     zerocalc(y);
     signcalc(y);
@@ -2032,7 +2033,7 @@ void cpu::op_dey() {
 // PAGE_CROSS_PENALTY in testa al file).
 // ============================================================================
 
-void cpu::op_bpl() {
+HOT void cpu::op_bpl() {
     int8_t offset = (int8_t)mem_read(pc++);
     if ((cpustatus & FLAG_SIGN) == 0) {
         uint16_t oldpc = pc;
@@ -2041,7 +2042,7 @@ void cpu::op_bpl() {
     }
 }
 
-void cpu::op_bmi() {
+HOT void cpu::op_bmi() {
     int8_t offset = (int8_t)mem_read(pc++);
     if (cpustatus & FLAG_SIGN) {
         uint16_t oldpc = pc;
@@ -2050,7 +2051,7 @@ void cpu::op_bmi() {
     }
 }
 
-void cpu::op_bvc() {
+HOT void cpu::op_bvc() {
     int8_t offset = (int8_t)mem_read(pc++);
     if ((cpustatus & FLAG_OVERFLOW) == 0) {
         uint16_t oldpc = pc;
@@ -2059,7 +2060,7 @@ void cpu::op_bvc() {
     }
 }
 
-void cpu::op_bvs() {
+HOT void cpu::op_bvs() {
     int8_t offset = (int8_t)mem_read(pc++);
     if (cpustatus & FLAG_OVERFLOW) {
         uint16_t oldpc = pc;
@@ -2068,7 +2069,7 @@ void cpu::op_bvs() {
     }
 }
 
-void cpu::op_bcc() {
+HOT void cpu::op_bcc() {
     int8_t offset = (int8_t)mem_read(pc++);
     if ((cpustatus & FLAG_CARRY) == 0) {
         uint16_t oldpc = pc;
@@ -2077,7 +2078,7 @@ void cpu::op_bcc() {
     }
 }
 
-void cpu::op_bcs() {
+HOT void cpu::op_bcs() {
     int8_t offset = (int8_t)mem_read(pc++);
     if (cpustatus & FLAG_CARRY) {
         uint16_t oldpc = pc;
@@ -2086,7 +2087,7 @@ void cpu::op_bcs() {
     }
 }
 
-void cpu::op_bne() {
+HOT void cpu::op_bne() {
     int8_t offset = (int8_t)mem_read(pc++);
     if ((cpustatus & FLAG_ZERO) == 0) {
         uint16_t oldpc = pc;
@@ -2095,7 +2096,7 @@ void cpu::op_bne() {
     }
 }
 
-void cpu::op_beq() {
+HOT void cpu::op_beq() {
     int8_t offset = (int8_t)mem_read(pc++);
     if (cpustatus & FLAG_ZERO) {
         uint16_t oldpc = pc;
@@ -2108,34 +2109,34 @@ void cpu::op_beq() {
 // ISTRUZIONI FUSE: JUMPS/CALLS
 // ============================================================================
 
-void cpu::op_jmp_abs() {
+HOT void cpu::op_jmp_abs() {
     pc = mem_read(pc) | (mem_read(pc + 1) << 8);
 }
 
-void cpu::op_jmp_ind() {
+HOT void cpu::op_jmp_ind() {
     uint16_t addr = mem_read(pc) | (mem_read(pc + 1) << 8);
     uint16_t addr2 = (addr & 0xFF00) | ((addr + 1) & 0x00FF);
     pc = mem_read(addr) | (mem_read(addr2) << 8);
 }
 
-void cpu::op_jsr() {
+HOT void cpu::op_jsr() {
     uint16_t addr = mem_read(pc) | (mem_read(pc + 1) << 8);
     push16(pc + 1);
     pc = addr;
 }
 
-void cpu::op_rts() {
+HOT void cpu::op_rts() {
     pc = pull16() + 1;
 }
 
 // FIX #6: mancava "| FLAG_CONSTANT" dopo il pull dello status register
 // (il bit 5 è sempre letto come 1 sullo stack reale).
-void cpu::op_rti() {
+HOT void cpu::op_rti() {
     cpustatus = pull8() | FLAG_CONSTANT;
     pc = pull16();
 }
 
-void cpu::op_brk() {
+HOT void cpu::op_brk() {
     pc++;
     push16(pc);
     push8(cpustatus | FLAG_BREAK);
@@ -2147,21 +2148,21 @@ void cpu::op_brk() {
 // ISTRUZIONI FUSE: STACK
 // ============================================================================
 
-void cpu::op_pha() {
+HOT void cpu::op_pha() {
     push8(a);
 }
 
-void cpu::op_pla() {
+HOT void cpu::op_pla() {
     a = pull8();
     zerocalc(a);
     signcalc(a);
 }
 
-void cpu::op_php() {
+HOT void cpu::op_php() {
     push8(cpustatus | FLAG_BREAK);
 }
 
-void cpu::op_plp() {
+HOT void cpu::op_plp() {
     cpustatus = pull8() | FLAG_CONSTANT;
 }
 
@@ -2169,37 +2170,37 @@ void cpu::op_plp() {
 // ISTRUZIONI FUSE: TRANSFERS
 // ============================================================================
 
-void cpu::op_tax() {
+HOT void cpu::op_tax() {
     x = a;
     zerocalc(x);
     signcalc(x);
 }
 
-void cpu::op_txa() {
+HOT void cpu::op_txa() {
     a = x;
     zerocalc(a);
     signcalc(a);
 }
 
-void cpu::op_tay() {
+HOT void cpu::op_tay() {
     y = a;
     zerocalc(y);
     signcalc(y);
 }
 
-void cpu::op_tya() {
+HOT void cpu::op_tya() {
     a = y;
     zerocalc(a);
     signcalc(a);
 }
 
-void cpu::op_tsx() {
+HOT void cpu::op_tsx() {
     x = sp;
     zerocalc(x);
     signcalc(x);
 }
 
-void cpu::op_txs() {
+HOT void cpu::op_txs() {
     sp = x;
 }
 
@@ -2207,36 +2208,64 @@ void cpu::op_txs() {
 // ISTRUZIONI FUSE: FLAGS
 // ============================================================================
 
-void cpu::op_clc() {
+HOT void cpu::op_clc() {
     clearcarry();
 }
 
-void cpu::op_sec() {
+HOT void cpu::op_sec() {
     setcarry();
 }
 
-void cpu::op_cli() {
+HOT void cpu::op_cli() {
     clearinterrupt();
 }
 
-void cpu::op_sei() {
+HOT void cpu::op_sei() {
     setinterrupt();
 }
 
-void cpu::op_clv() {
+HOT void cpu::op_clv() {
     clearoverflow();
 }
 
-void cpu::op_cld() {
+HOT void cpu::op_cld() {
     cleardecimal();
 }
 
-void cpu::op_sed() {
+HOT void cpu::op_sed() {
     setdecimal();
 }
 
-void cpu::op_nop() {
+HOT void cpu::op_nop() {
     // No operation
+}
+
+// ============================================================================
+// DRIVE D64 VIRTUALE: le routine seriali del KERNAL (LISTEN, TALK, SECOND, TKSA, CIOUT, ACPTR,
+// UNLSN, UNTLK) sono sostituite da D64Drive. Ogni trap fa quello che farebbe la routine originale
+// per chi la chiama: registri, flag C/I, status ($90) e ritorno con RTS.
+// ============================================================================
+HOT void cpu::op_hosttrap() {
+    const uint16_t ta = pc - 1;
+    if (!diskTrapsEnabled || !isDiskTrapAddr(ta)) return;       // un vero $02 resta un NOP
+
+    uint8_t st = 0;
+    bool irqOn = true;                                          // le routine originali finiscono con CLI...
+    switch (ta) {
+        case 0xED0C: st = g_d64.listen(a);  break;              // LISTEN
+        case 0xED09: st = g_d64.talk(a);    break;              // TALK
+        case 0xEDB9: st = g_d64.second(a);  irqOn = false; break;   // SECOND (lascia SEI, chiude UNLSN)
+        case 0xEDC7: st = g_d64.tksa(a);    break;              // TKSA
+        case 0xEDDD: g_d64.ciout(a);        irqOn = false; break;   // CIOUT (non tocca I)
+        case 0xEDEF: g_d64.untlk();         break;              // UNTLK
+        case 0xEDFE: g_d64.unlsn();         break;              // UNLSN
+        case 0xEE13: { uint8_t b = 0; st = g_d64.acptr(b); a = b; break; }   // ACPTR
+    }
+    if (ta == 0xEDB9) setinterrupt();
+    else if (irqOn)   clearinterrupt();
+    memory[0x90] |= st;                                         // ST
+    clearcarry();
+    pc = pull16() + 1;                                          // RTS
 }
 
 // ============================================================================

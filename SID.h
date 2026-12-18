@@ -16,6 +16,7 @@
 #define SID_H
 
 #include "configs.h"
+#include "hot.h"
 #include <stdint.h>
 #include "SID_shared.h"
 #include <Arduino.h>
@@ -94,6 +95,9 @@ private:
     // ADSR step tables
     uint16_t atkStep[16];
     uint16_t decRelStep[16];
+    uint16_t atkPeriod[16];     // v3: RATE_PERIODS/100 precalcolato (niente divisioni per campione)
+    uint16_t decRelPeriod[16];  // v3: RATE_PERIODS/50 precalcolato
+    int16_t  dacLut[4096];      // v3: DAC gia' scalato a int16 (8 KB in RAM, 16 KB di tabella in flash non letta piu')
     
     // Anti-aliasing
     int16_t aa_x1, aa_x2, aa_y1, aa_y2;
