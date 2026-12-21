@@ -80,7 +80,7 @@
 #define FRAME_US                 20000  // durata frame PAL (approx) per i calcoli del pacer
 #define VIDEO_STRIP_H            10     // righe per strip di conversione/DMA (200 = 10 strip)
 
-#define PROFILE_STATS            1      // statistiche sul seriale ogni 250 frame
+#define PROFILE_STATS            0      // statistiche sul seriale ogni 250 frame
 
 // ---- Dischi D64 (solo modalita' BASIC) ----
 // In BASIC premi FIRE + SKIP insieme: si apre un menu con i file .d64 di DISK_DIR. Scelto il disco,
