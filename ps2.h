@@ -69,6 +69,16 @@ int PS2_readKey();
 
 uint8_t get_scan_code(void);
 
+// Lettura scancode grezzo: true se un byte e' disponibile (anche 0x00 di overrun)
+bool PS2_getScanCode(uint8_t *code);
+// Svuota il buffer di ricezione
+void PS2_flush(void);
+
+// Diagnostica: frame scartati (start/parita'/stop errati o troncati) e byte persi
+uint32_t PS2_getFrameErrors(void);
+uint32_t PS2_getOverflows(void);
+uint32_t PS2_getGlitches(void);
+
 // Hook per diagnostica
 void PS2_setISRHook(volatile uint32_t* counter);
 

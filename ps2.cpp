@@ -15,8 +15,25 @@
 #include "ps2.h"
 #include "pico/stdlib.h"
 #include "hardware/gpio.h"
+#include "hardware/irq.h"
+#include "hardware/sync.h"
+#include "hardware/timer.h"
 
-#define BUFFER_SIZE 45
+// Ring buffer degli scancode: dimensione potenza di 2 (indici con maschera)
+#define PS2_RX_BUFFER_SIZE 64
+#define PS2_RX_BUFFER_MASK (PS2_RX_BUFFER_SIZE - 1)
+
+// Se tra due fronti di clock passa piu' di questo tempo, il frame in corso e' perso
+// e il decoder si riallinea. Un bit PS/2 dura 60..100 us (10..16.7 kHz).
+#define PS2_BIT_TIMEOUT_US 500
+
+// Filtro anti-glitch: un fronte vero arriva almeno 60 us dopo il precedente (clock max
+// 16.7 kHz) e il clock resta basso 30..50 us. Fronti piu' ravvicinati, o con il clock gia'
+// tornato alto quando l'ISR parte, sono disturbi (es. accoppiamento con BCLK I2S o display).
+#define PS2_MIN_EDGE_US 20
+
+// Priorita' NVIC del banco GPIO (0 = massima). Il PS/2 tollera ~30 us di latenza.
+#define PS2_GPIO_IRQ_PRIORITY 0x40
 
 #define BREAK 0x01
 #define MODIFIER 0x02
@@ -27,14 +44,29 @@
 int ps2DataPin;
 int ps2ClkPin;
 
-volatile uint8_t buffer[BUFFER_SIZE];
-volatile uint8_t head = 0, tail = 0;
+// Produttore: ISR (core0). Consumatore: PS2Keyboard::processKeys().
+static volatile uint8_t rxBuffer[PS2_RX_BUFFER_SIZE];
+static volatile uint8_t rxHead = 0;   // prossimo slot da scrivere (solo ISR)
+static volatile uint8_t rxTail = 0;   // prossimo slot da leggere (solo consumatore)
+
+// Diagnostica
+static volatile uint32_t ps2FrameErrors = 0;   // start/parita'/stop errati o frame troncati
+static volatile uint32_t ps2Overflows = 0;     // byte persi a buffer pieno
+static volatile uint32_t ps2Glitches = 0;      // fronti di clock scartati dal filtro
+
+// Stato del decoder (usato solo dentro l'ISR)
+static uint8_t  rxBitCount = 0;
+static uint8_t  rxData = 0;
+static uint8_t  rxParity = 0;
+static uint32_t rxLastEdgeUs = 0;
+
 uint8_t CharBuffer = 0;
 uint8_t UTF8next = 0;
 const PS2Keymap_t *keymap = &PS2Keymap_IT;  // Default IT
 
 volatile uint32_t* external_isr_counter = NULL;
 static bool ps2_initialized = false;
+static int  ps2HandlerPin = -1;    // pin su cui e' installato il raw handler
 
 void PS2_setISRHook(volatile uint32_t* counter) {
     external_isr_counter = counter;
@@ -147,66 +179,137 @@ const PS2Keymap_t PS2Keymap_IT = {
 	 0, 0, 0, 0}
 };
 
-// ISR IN RAM per zero-latency
-void __not_in_flash_func(ps2_gpio_callback)(uint gpio, uint32_t events)
+// ═══════════════════════════════════════════════════
+// RICEZIONE PS/2 (raw GPIO IRQ, in RAM)
+// ═══════════════════════════════════════════════════
+// Si usa un "raw handler" del banco GPIO invece di gpio_set_irq_enabled_with_callback():
+// il callback GPIO del pico-sdk e' UNO SOLO per core, e attachInterrupt() di Arduino
+// (pulsanti SKIP, REBOOT, JOY PORT, KB TOGGLE) lo sovrascrive, staccando il PS/2.
+// Il raw handler convive con attachInterrupt() e non passa dal dispatcher in flash.
+//
+// Frame PS/2 (11 bit, campionati sul fronte di discesa del clock):
+//   start(0) | 8 bit dati LSB first | parita' dispari | stop(1)
+// Ogni frame viene validato: i byte corrotti vengono scartati invece di diventare
+// tasti sbagliati, e il decoder si riallinea su uno start bit valido.
+
+static inline void __not_in_flash_func(ps2_push)(uint8_t value)
 {
+    uint8_t next = (uint8_t)((rxHead + 1) & PS2_RX_BUFFER_MASK);
+    if (next == rxTail) {
+        ps2Overflows++;
+        return;
+    }
+    rxBuffer[rxHead] = value;
+    __compiler_memory_barrier();
+    rxHead = next;
+}
+
+static void __not_in_flash_func(ps2_clk_irq_handler)(void)
+{
+    const uint pin = (uint)ps2ClkPin;
+    const uint32_t edgeMask = (uint32_t)GPIO_IRQ_EDGE_FALL << (4u * (pin & 7u));
+    io_bank0_irq_ctrl_hw_t *irqCtrl = get_core_irq_ctrl(get_core_num());
+
+    if (!(irqCtrl->ints[pin >> 3] & edgeMask)) {
+        return;   // IRQ di un altro GPIO: lo gestisce il dispatcher standard
+    }
+
+    // Il dato e' valido per tutta la fase bassa del clock: campionarlo subito,
+    // tre volte, a maggioranza (un picco di disturbo sul DATA non cambia il bit)
+    const uint32_t dataMask = 1u << (uint)ps2DataPin;
+    const uint32_t s1 = sio_hw->gpio_in;
+    const uint32_t s2 = sio_hw->gpio_in;
+    const uint32_t s3 = sio_hw->gpio_in;
+    const uint8_t bit = (((s1 & dataMask) ? 1 : 0) + ((s2 & dataMask) ? 1 : 0) + ((s3 & dataMask) ? 1 : 0)) >= 2 ? 1u : 0u;
+    const bool clockStillLow = !(s3 & (1u << pin));
+    io_bank0_hw->intr[pin >> 3] = edgeMask;   // ack del fronte (W1C)
+
     if (external_isr_counter) {
         (*external_isr_counter)++;
     }
-    
-    if (gpio == ps2ClkPin)
-    {
-        static uint8_t bitcount = 0;
-        static uint8_t incoming = 0;
-        static uint32_t prev_ms = 0;
-        uint32_t now_ms;
-        uint8_t n, val;
 
-        val = gpio_get(ps2DataPin);
-        now_ms = to_ms_since_boot(get_absolute_time());
+    const uint32_t now = time_us_32();
 
-        if (now_ms - prev_ms > 50)
-        {
-            bitcount = 0;
-            incoming = 0;
-        }
-        prev_ms = now_ms;
-
-        n = bitcount - 1;
-        if (n <= 7)
-        {
-            incoming |= (val << n);
-        }
-        bitcount++;
-        if (bitcount == 11)
-        {
-            uint8_t i = head + 1;
-            if (i >= BUFFER_SIZE)
-                i = 0;
-            if (i != tail)
-            {
-                buffer[i] = incoming;
-                head = i;
-            }
-            bitcount = 0;
-            incoming = 0;
-        }
+    // Glitch: clock gia' risalito, oppure fronte troppo vicino al precedente
+    if (!clockStillLow || (rxBitCount != 0 && (uint32_t)(now - rxLastEdgeUs) < PS2_MIN_EDGE_US)) {
+        ps2Glitches++;
+        return;
     }
+    if (rxBitCount != 0 && (uint32_t)(now - rxLastEdgeUs) > PS2_BIT_TIMEOUT_US) {
+        ps2FrameErrors++;          // frame troncato: riparti da capo
+        rxBitCount = 0;
+    }
+    rxLastEdgeUs = now;
+
+    if (rxBitCount == 0) {
+        // Attesa start bit: un '1' qui significa che siamo fuori sincronia, ignoralo
+        if (bit == 0) {
+            rxData = 0;
+            rxParity = 0;
+            rxBitCount = 1;
+        }
+        return;
+    }
+
+    if (rxBitCount <= 8) {
+        rxData |= (uint8_t)(bit << (rxBitCount - 1));
+        rxParity ^= bit;
+        rxBitCount++;
+        return;
+    }
+
+    if (rxBitCount == 9) {
+        rxParity ^= bit;           // con parita' dispari il totale di '1' deve essere dispari
+        rxBitCount++;
+        return;
+    }
+
+    // rxBitCount == 10: stop bit
+    if (bit == 1 && rxParity == 1) {
+        ps2_push(rxData);
+    } else {
+        ps2FrameErrors++;
+    }
+    rxBitCount = 0;
 }
 
+bool PS2_getScanCode(uint8_t *code)
+{
+    uint8_t t = rxTail;
+    if (t == rxHead) {
+        return false;
+    }
+    __compiler_memory_barrier();
+    *code = rxBuffer[t];
+    rxTail = (uint8_t)((t + 1) & PS2_RX_BUFFER_MASK);
+    return true;
+}
+
+// Compatibilita': 0 = nessun dato (lo scancode 0x00 di overrun non e' distinguibile)
 uint8_t get_scan_code(void)
 {
-    uint8_t c, i;
+    uint8_t c;
+    return PS2_getScanCode(&c) ? c : 0;
+}
 
-    i = tail;
-    if (i == head)
-        return 0;
-    i++;
-    if (i >= BUFFER_SIZE)
-        i = 0;
-    c = buffer[i];
-    tail = i;
-    return c;
+void PS2_flush(void)
+{
+    rxTail = rxHead;
+}
+
+uint32_t PS2_getFrameErrors(void)
+{
+    return ps2FrameErrors;
+}
+
+uint32_t PS2_getOverflows(void)
+{
+    return ps2Overflows;
+}
+
+uint32_t PS2_getGlitches(void)
+{
+    return ps2Glitches;
 }
 
 char get_iso8859_code(void)
@@ -371,26 +474,45 @@ int PS2_readKey()
 
 void PS2_init(int d, int c)
 {
+    // Re-init: ferma l'IRQ prima di toccare pin e stato del decoder
+    if (ps2_initialized) {
+        gpio_set_irq_enabled((uint)ps2ClkPin, GPIO_IRQ_EDGE_FALL, false);
+    }
+
     ps2DataPin = d;
     ps2ClkPin = c;
 
     gpio_init(ps2DataPin);
     gpio_set_dir(ps2DataPin, GPIO_IN);
-    gpio_pull_up(ps2DataPin);
     gpio_set_pulls(ps2DataPin, true, false);
-    
+    gpio_set_input_hysteresis_enabled(ps2DataPin, true);   // Schmitt trigger
+
     gpio_init(ps2ClkPin);
     gpio_set_dir(ps2ClkPin, GPIO_IN);
-    gpio_pull_up(ps2ClkPin);
     gpio_set_pulls(ps2ClkPin, true, false);
+    gpio_set_input_hysteresis_enabled(ps2ClkPin, true);
 
-    if (ps2_initialized) {
-        gpio_set_irq_enabled(ps2ClkPin, GPIO_IRQ_EDGE_FALL, false);
-        sleep_ms(10);
+    // Decoder e buffer puliti (IRQ del clock disabilitato)
+    rxBitCount = 0;
+    rxData = 0;
+    rxParity = 0;
+    rxLastEdgeUs = time_us_32();
+    rxTail = rxHead;
+
+    // Raw handler installato UNA sola volta (il pico-sdk va in hard_assert se ripetuto)
+    if (ps2HandlerPin != ps2ClkPin) {
+        if (ps2HandlerPin >= 0) {
+            gpio_remove_raw_irq_handler_masked(1u << ps2HandlerPin, ps2_clk_irq_handler);
+        }
+        gpio_add_raw_irq_handler_with_order_priority((uint)ps2ClkPin, ps2_clk_irq_handler,
+                                                     PICO_SHARED_IRQ_HANDLER_HIGHEST_ORDER_PRIORITY);
+        ps2HandlerPin = ps2ClkPin;
     }
-    
-    gpio_set_irq_enabled_with_callback(ps2ClkPin, GPIO_IRQ_EDGE_FALL, true, &ps2_gpio_callback);
-    
+
+    irq_set_priority(IO_IRQ_BANK0, PS2_GPIO_IRQ_PRIORITY);
+    gpio_set_irq_enabled((uint)ps2ClkPin, GPIO_IRQ_EDGE_FALL, true);   // azzera anche i fronti pendenti
+    irq_set_enabled(IO_IRQ_BANK0, true);
+
     ps2_initialized = true;
 }
 

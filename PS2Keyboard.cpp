@@ -18,24 +18,195 @@ extern "C" {
 #include "hardware/irq.h"
 #include "hardware/sync.h"
 #include "hardware/gpio.h"
+#include "hardware/timer.h"
 }
+
+// Il KERNAL legge la tastiera a ~60 Hz di tempo C64 (ogni ~16.4 ms) e riconosce una nuova
+// pressione dello STESSO tasto solo se in una scansione intermedia lo vede rilasciato.
+// L'emulazione v2 e' agganciata all'audio e puo' andare piu' lenta del tempo reale: pressione,
+// rilascio e nuova pressione possono arrivare "compressi" in pochi ms di tempo C64 e il KERNAL
+// non li vede. Per questo gli eventi passano da una coda e ogni cambio della matrice resta
+// stabile almeno PS2_EVENT_GAP_US di tempo C64 (> una scansione) prima del successivo.
+#define PS2_EVENT_GAP_US 20000u
+#define PS2_MAX_HELD     16
+#define PS2_QUEUE_SIZE   64          // potenza di 2
 
 // Variabili statiche
 int PS2Keyboard::dataPin = 0;
 int PS2Keyboard::clkPin = 0;
 volatile uint8_t PS2Keyboard::keyMatrix[8] = {0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF};
+volatile uint8_t PS2Keyboard::ps2Matrix[8] = {0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF};
 PS2KeyboardMode PS2Keyboard::currentMode = PS2_MODE_DISABLED;
 PS2KeyboardLayout PS2Keyboard::currentLayout = PS2_LAYOUT_US;
 PS2Keyboard* PS2Keyboard::instance = nullptr;
 volatile bool PS2Keyboard::processingEnabled = true;
 
-// Tracking tasti premuti
-static uint8_t pressedKeys[16] = {0};
-static uint8_t pressedCount = 0;
-
 volatile uint32_t PS2Keyboard::isrCallCount = 0;
 volatile uint32_t PS2Keyboard::scancodeCount = 0;
 volatile uint32_t PS2Keyboard::matrixUpdateCount = 0;
+
+// ═══════════════════════════════════════════════════
+// MAPPATURA SCANCODE (set 2) -> MATRICE C64 [col = PA, row = PB]
+// ═══════════════════════════════════════════════════
+#define KF_SHIFT 0x01   // il tasto C64 richiede SHIFT (es. CRSR UP = SHIFT + CRSR DOWN)
+
+struct ScancodeMapping {
+    uint8_t scancode;
+    uint8_t col;
+    uint8_t row;
+    uint8_t flags;
+};
+
+// Tasti senza prefisso E0
+static const ScancodeMapping scancodeMap[] = {
+    // Numeri
+    {0x16, 7, 0, 0}, {0x1E, 7, 3, 0}, {0x26, 1, 0, 0}, {0x25, 1, 3, 0}, {0x2E, 2, 0, 0},
+    {0x36, 2, 3, 0}, {0x3D, 3, 0, 0}, {0x3E, 3, 3, 0}, {0x46, 4, 0, 0}, {0x45, 4, 3, 0},
+
+    // Lettere
+    {0x15, 7, 6, 0}, {0x1D, 1, 1, 0}, {0x24, 1, 6, 0}, {0x2D, 2, 1, 0}, {0x2C, 2, 6, 0},
+    {0x35, 3, 1, 0}, {0x3C, 3, 6, 0}, {0x43, 4, 1, 0}, {0x44, 4, 6, 0}, {0x4D, 5, 1, 0},
+    {0x1C, 1, 2, 0}, {0x1B, 1, 5, 0}, {0x23, 2, 2, 0}, {0x2B, 2, 5, 0}, {0x34, 3, 2, 0},
+    {0x33, 3, 5, 0}, {0x3B, 4, 2, 0}, {0x42, 4, 5, 0}, {0x4B, 5, 2, 0}, {0x1A, 1, 4, 0},
+    {0x22, 2, 7, 0}, {0x21, 2, 4, 0}, {0x2A, 3, 7, 0}, {0x32, 3, 4, 0}, {0x31, 4, 7, 0},
+    {0x3A, 4, 4, 0},
+
+    // Simboli (posizioni su tastiera IT)
+    {0x29, 7, 4, 0},   // SPACE
+    {0x41, 5, 7, 0},   // ,
+    {0x49, 5, 4, 0},   // .
+    {0x4C, 6, 2, 0},   // ò        -> ;
+    {0x52, 5, 5, 0},   // à        -> :   (prima era (7,3) = '2', errore)
+    {0x5D, 6, 5, 0},   // ù        -> =   (prima '£'; '=' non era raggiungibile)
+    {0x4E, 5, 3, 0},   // '        -> -
+    {0x55, 5, 0, 0},   // ì        -> +
+    {0x54, 5, 6, 0},   // è        -> @
+    {0x5B, 6, 1, 0},   // +        -> *
+    {0x61, 6, 7, 0},   // < >      -> /
+    {0x4A, 6, 7, 0},   // -        -> /   (stessa posizione del '/' C64, a destra del '.')
+    {0x0E, 7, 1, 0},   // \        -> <-  (in alto a sinistra come sul C64)
+
+    // Tasti speciali
+    {0x5A, 0, 1, 0},   // ENTER     -> RETURN
+    {0x66, 0, 0, 0},   // BACKSPACE -> INST/DEL
+    {0x76, 7, 7, 0},   // ESC       -> RUN/STOP
+    {0x0D, 7, 2, 0},   // TAB       -> CTRL
+    {0x14, 7, 5, 0},   // CTRL sx   -> C=
+
+    // SHIFT
+    {0x12, 1, 7, 0}, {0x59, 6, 4, 0},
+
+    // Function keys (F2/F4/F6/F8 = SHIFT + F1/F3/F5/F7 come sul C64)
+    {0x05, 0, 4, 0}, {0x06, 0, 4, KF_SHIFT},
+    {0x04, 0, 5, 0}, {0x0C, 0, 5, KF_SHIFT},
+    {0x03, 0, 6, 0}, {0x0B, 0, 6, KF_SHIFT},
+    {0x83, 0, 3, 0}, {0x0A, 0, 3, KF_SHIFT},
+
+    // Tastierino 8/2/4/6 come cursori (comportamento precedente, con UP/LEFT corretti)
+    {0x75, 0, 7, KF_SHIFT}, {0x72, 0, 7, 0}, {0x6B, 0, 2, KF_SHIFT}, {0x74, 0, 2, 0},
+};
+
+// Tasti con prefisso E0. Solo questi: gli altri E0 (tasti multimediali, Windows,
+// AltGr, ...) vengono ignorati invece di essere confusi con lettere.
+static const ScancodeMapping extScancodeMap[] = {
+    {0x75, 0, 7, KF_SHIFT},   // freccia su       -> CRSR UP
+    {0x72, 0, 7, 0},          // freccia giu'     -> CRSR DOWN
+    {0x6B, 0, 2, KF_SHIFT},   // freccia sinistra -> CRSR LEFT
+    {0x74, 0, 2, 0},          // freccia destra   -> CRSR RIGHT
+    {0x5A, 0, 1, 0},          // Enter tastierino -> RETURN
+    {0x4A, 6, 7, 0},          // / tastierino     -> /
+    {0x6C, 6, 3, 0},          // Home             -> CLR/HOME
+    {0x71, 0, 0, 0},          // Canc             -> DEL
+    {0x70, 0, 0, KF_SHIFT},   // Ins              -> INST
+    {0x7D, 6, 6, 0},          // Pag su           -> freccia su C64
+    {0x69, 6, 0, 0},          // Fine             -> £
+    {0x14, 7, 5, 0},          // CTRL dx          -> C=
+};
+
+static bool findMapping(uint16_t key, ScancodeMapping* out) {
+    const bool ext = (key & 0x100) != 0;
+    const uint8_t code = (uint8_t)(key & 0xFF);
+    const ScancodeMapping* table = ext ? extScancodeMap : scancodeMap;
+    const size_t count = ext ? (sizeof(extScancodeMap) / sizeof(ScancodeMapping))
+                             : (sizeof(scancodeMap) / sizeof(ScancodeMapping));
+    for (size_t i = 0; i < count; i++) {
+        if (table[i].scancode == code) {
+            *out = table[i];
+            return true;
+        }
+    }
+    return false;
+}
+
+// ═══════════════════════════════════════════════════
+// STATO TASTI E CODA EVENTI
+// ═══════════════════════════════════════════════════
+// logicalKeys: tasti premuti secondo la tastiera (aggiornato subito, serve a scartare
+//              le ripetizioni automatiche e i rilasci di tasti mai premuti).
+// appliedKeys: tasti attualmente presenti nella matrice vista dal C64.
+// eventQueue : pressioni/rilasci in attesa di essere applicati alla matrice.
+struct HeldKey {
+    uint16_t key;          // scancode | 0x100 se esteso (E0)
+    uint8_t  col;
+    uint8_t  row;
+    uint8_t  flags;
+};
+
+struct KeyEvent {
+    uint16_t key;
+    bool     release;
+};
+
+static uint16_t logicalKeys[PS2_MAX_HELD];
+static uint8_t  logicalCount = 0;
+
+static HeldKey  appliedKeys[PS2_MAX_HELD];
+static uint8_t  appliedCount = 0;
+
+static KeyEvent eventQueue[PS2_QUEUE_SIZE];
+static uint8_t  queueHead = 0, queueTail = 0;
+static uint32_t lastApplyUs = 0;
+static bool     anyApplied = false;
+static uint32_t queueDrops = 0;
+
+// Stato del parser dei prefissi
+static bool    breakNext = false;
+static bool    extNext = false;
+static uint8_t pauseSkip = 0;
+
+static int findLogical(uint16_t key) {
+    for (uint8_t i = 0; i < logicalCount; i++) {
+        if (logicalKeys[i] == key) {
+            return i;
+        }
+    }
+    return -1;
+}
+
+static int findApplied(uint16_t key) {
+    for (uint8_t i = 0; i < appliedCount; i++) {
+        if (appliedKeys[i].key == key) {
+            return i;
+        }
+    }
+    return -1;
+}
+
+static bool enqueueEvent(uint16_t key, bool release) {
+    uint8_t next = (uint8_t)((queueHead + 1) & (PS2_QUEUE_SIZE - 1));
+    if (next == queueTail) {
+        queueDrops++;
+        return false;
+    }
+    eventQueue[queueHead].key = key;
+    eventQueue[queueHead].release = release;
+    queueHead = next;
+    return true;
+}
+
+static uint8_t queueDepth() {
+    return (uint8_t)((queueHead - queueTail) & (PS2_QUEUE_SIZE - 1));
+}
 
 PS2Keyboard::PS2Keyboard() {
     instance = this;
@@ -49,13 +220,8 @@ void PS2Keyboard::begin(int data, int clk, PS2KeyboardLayout layout) {
     for (int i = 0; i < 8; i++) {
         keyMatrix[i] = 0xFF;
     }
-    
-    // Reset tracking
-    pressedCount = 0;
-    for (int i = 0; i < 16; i++) {
-        pressedKeys[i] = 0;
-    }
-    
+    releaseAll();
+
     bool isrWasActive = (isrCallCount > 0);
     
     if (!isrWasActive) {
@@ -110,200 +276,231 @@ void PS2Keyboard::setMode(PS2KeyboardMode mode) {
     }
 }
 
+void PS2Keyboard::releaseAll() {
+    logicalCount = 0;
+    appliedCount = 0;
+    queueHead = queueTail = 0;
+    anyApplied = false;
+    breakNext = false;
+    extNext = false;
+    pauseSkip = 0;
+
+    uint32_t irq_state = save_and_disable_interrupts();
+    for (int i = 0; i < 8; i++) {
+        ps2Matrix[i] = 0xFF;
+    }
+    restore_interrupts(irq_state);
+}
+
 void PS2Keyboard::processKeys(uint8_t maxKeys) {
+    processKeys(maxKeys, time_us_32());
+}
+
+void PS2Keyboard::processKeys(uint8_t maxKeys, uint32_t nowUs) {
     if (!processingEnabled) {
         return;
     }
     
     uint8_t processed = 0;
+    uint8_t scancode;
     
-    while (processed < maxKeys) {
-        uint8_t scancode = get_scan_code();
-        
-        if (scancode == 0) {
-            break;
-        }
-        
+    while (processed < maxKeys && PS2_getScanCode(&scancode)) {
         scancodeCount++;
-        handleScancode(scancode);
+        handleScancode(scancode, nowUs);
         processed++;
     }
+
+    applyQueuedEvents(nowUs);
 }
 
-void PS2Keyboard::handleScancode(uint8_t scancode) {
-    static bool breakNext = false;
-    
-    if (scancode == 0xF0) {
-        breakNext = true;
-        return;
-    }
-    
-    if (breakNext) {
-        breakNext = false;
-        releaseScancode(scancode);
-        return;
-    }
-    
-    pressScancode(scancode);
+uint8_t PS2Keyboard::pendingEvents() {
+    return queueDepth();
 }
 
-// ⚡ HELPER: Trova mapping scancode → matrix
-struct ScancodeMapping {
-    uint8_t scancode;
-    uint8_t col;
-    uint8_t row;
-};
+uint32_t PS2Keyboard::droppedEvents() {
+    return queueDrops;
+}
 
-static const ScancodeMapping scancodeMap[] = {
-    // Numeri
-    {0x16, 7, 0}, {0x1E, 7, 3}, {0x26, 1, 0}, {0x25, 1, 3}, {0x2E, 2, 0},
-    {0x36, 2, 3}, {0x3D, 3, 0}, {0x3E, 3, 3}, {0x46, 4, 0}, {0x45, 4, 3},
-    
-    // Lettere
-    {0x15, 7, 6}, {0x1D, 1, 1}, {0x24, 1, 6}, {0x2D, 2, 1}, {0x2C, 2, 6},
-    {0x35, 3, 1}, {0x3C, 3, 6}, {0x43, 4, 1}, {0x44, 4, 6}, {0x4D, 5, 1},
-    {0x1C, 1, 2}, {0x1B, 1, 5}, {0x23, 2, 2}, {0x2B, 2, 5}, {0x34, 3, 2},
-    {0x33, 3, 5}, {0x3B, 4, 2}, {0x42, 4, 5}, {0x4B, 5, 2}, {0x1A, 1, 4},
-    {0x22, 2, 7}, {0x21, 2, 4}, {0x2A, 3, 7}, {0x32, 3, 4}, {0x31, 4, 7},
-    {0x3A, 4, 4},
-    
-    // Simboli
-    {0x29, 7, 4}, {0x41, 5, 7}, {0x49, 5, 4}, {0x4C, 6, 2}, {0x4E, 5, 3},
-    {0x55, 5, 0}, {0x54, 5, 6}, {0x5B, 6, 1}, {0x5D, 6, 0}, {0x52, 7, 3},
-    {0x61, 6, 7},
-    
-    // Tasti speciali
-    {0x5A, 0, 1}, {0x66, 0, 0}, {0x76, 7, 7},
-    
-    // SHIFT
-    {0x12, 1, 7}, {0x59, 6, 4},
-    
-    // Function keys
-    {0x05, 0, 4}, {0x06, 0, 4}, {0x04, 0, 5}, {0x0C, 0, 5},
-    {0x03, 0, 6}, {0x0B, 0, 6}, {0x83, 0, 3}, {0x0A, 0, 3},
-    
-    // Cursori
-    {0x75, 0, 7}, {0x72, 0, 7}, {0x6B, 0, 2}, {0x74, 0, 2},
-};
-
-// HELPER: Trova col/row da scancode
-bool findMapping(uint8_t scancode, uint8_t* col, uint8_t* row) {
-    for (size_t i = 0; i < sizeof(scancodeMap) / sizeof(ScancodeMapping); i++) {
-        if (scancodeMap[i].scancode == scancode) {
-            *col = scancodeMap[i].col;
-            *row = scancodeMap[i].row;
-            return true;
+// Applica alla matrice al massimo UN cambiamento ogni PS2_EVENT_GAP_US di tempo C64.
+void PS2Keyboard::applyQueuedEvents(uint32_t nowUs) {
+    while (queueTail != queueHead) {
+        if (anyApplied && (uint32_t)(nowUs - lastApplyUs) < PS2_EVENT_GAP_US) {
+            return;   // lo stato attuale non e' ancora stato visto da una scansione completa
         }
-    }
-    return false;
-}
 
-void PS2Keyboard::pressScancode(uint8_t scancode) {
-    uint8_t col, row;
-    
-    if (!findMapping(scancode, &col, &row)) {
-        #ifdef DEBUG_KEYBOARD
-        Serial.printf("Scancode not mapped: 0x%02X\n", scancode);
-        #endif
-        return;
-    }
-    
-    // Verifica se già premuto (evita duplicati)
-    for (uint8_t i = 0; i < pressedCount; i++) {
-        if (pressedKeys[i] == scancode) {
-            return;  // Già nella lista, skip
-        }
-    }
-    
-    // Aggiungi alla lista
-    if (pressedCount < 16) {
-        pressedKeys[pressedCount++] = scancode;
-    }
-    
-    // Aggiorna matrice
-    uint32_t irq_state = save_and_disable_interrupts();
-    
-    keyMatrix[col] &= ~(1 << row);
-    
-    __dmb();
-    __dsb();
-    __isb();
-    
-    restore_interrupts(irq_state);
-    
-    matrixUpdateCount++;
-    
-    #ifdef DEBUG_KEYBOARD
-    Serial.printf("Press: 0x%02X → Matrix[%d][%d] (premuti: %d)\n", 
-                 scancode, col, row, pressedCount);
-    #endif
-}
+        KeyEvent ev = eventQueue[queueTail];
+        queueTail = (uint8_t)((queueTail + 1) & (PS2_QUEUE_SIZE - 1));
 
-void PS2Keyboard::releaseScancode(uint8_t scancode) {
-    // Rimuovi dalla lista
-    bool found = false;
-    for (uint8_t i = 0; i < pressedCount; i++) {
-        if (pressedKeys[i] == scancode) {
-            // Shifta array
-            for (uint8_t j = i; j < pressedCount - 1; j++) {
-                pressedKeys[j] = pressedKeys[j + 1];
+        bool changed = false;
+        int idx = findApplied(ev.key);
+        if (ev.release) {
+            if (idx >= 0) {
+                for (uint8_t j = (uint8_t)idx; j + 1 < appliedCount; j++) {
+                    appliedKeys[j] = appliedKeys[j + 1];
+                }
+                appliedCount--;
+                changed = true;
             }
-            pressedCount--;
-            found = true;
-            break;
+        } else if (idx < 0 && appliedCount < PS2_MAX_HELD) {
+            ScancodeMapping m;
+            if (findMapping(ev.key, &m)) {
+                HeldKey& h = appliedKeys[appliedCount++];
+                h.key = ev.key;
+                h.col = m.col;
+                h.row = m.row;
+                h.flags = m.flags;
+                changed = true;
+            }
+        }
+
+        if (changed) {
+            rebuildMatrix();
+            lastApplyUs = nowUs;
+            anyApplied = true;
+            #ifdef DEBUG_KEYBOARD
+            Serial.printf("%s %s0x%02X (in coda: %u)\n", ev.release ? "Release" : "Press",
+                          (ev.key & 0x100) ? "E0 " : "", ev.key & 0xFF, queueDepth());
+            #endif
+            return;
         }
     }
-    
-    if (!found) {
+}
+
+void PS2Keyboard::handleScancode(uint8_t scancode, uint32_t nowUs) {
+    // Pausa: E1 14 77 E1 F0 14 F0 77 -> ignorata (gli F0 interni non contano)
+    if (pauseSkip) {
+        if (scancode != 0xF0) {
+            pauseSkip--;
+        }
+        return;
+    }
+
+    switch (scancode) {
+        case 0xE1:
+            pauseSkip = 2;
+            breakNext = false;
+            extNext = false;
+            return;
+
+        case 0xF0:
+            breakNext = true;
+            return;
+
+        case 0xE0:
+            extNext = true;
+            return;
+
+        case 0xAA:   // BAT ok: tastiera (ri)collegata o resettata
+        case 0xFC:   // BAT fallito
+        case 0x00:   // overrun del buffer della tastiera: i rilasci potrebbero essere persi
+        case 0xFF:
+            #ifdef DEBUG_KEYBOARD
+            Serial.printf("PS/2: codice 0x%02X, rilascio tutti i tasti\n", scancode);
+            #endif
+            releaseAll();
+            return;
+
+        case 0xFA:   // ACK
+        case 0xFE:   // resend
+        case 0xEE:   // echo
+            breakNext = false;
+            extNext = false;
+            return;
+
+        default:
+            break;
+    }
+
+    const bool isBreak = breakNext;
+    const bool isExt = extNext;
+    breakNext = false;
+    extNext = false;
+
+    // Shift "finti" inviati con frecce/Ins/Canc/Stamp quando NumLock e' attivo o
+    // SHIFT e' premuto (E0 12, E0 59, E0 F0 12...): ignorarli, altrimenti premono o
+    // rilasciano lo SHIFT del C64 a sproposito.
+    if (isExt && (scancode == 0x12 || scancode == 0x59)) {
+        return;
+    }
+
+    const uint16_t key = (uint16_t)scancode | (isExt ? 0x100 : 0);
+    if (isBreak) {
+        releaseScancode(key, nowUs);
+    } else {
+        pressScancode(key, nowUs);
+    }
+}
+
+void PS2Keyboard::pressScancode(uint16_t key, uint32_t nowUs) {
+    (void)nowUs;
+    if (findLogical(key) >= 0) {
+        return;   // ripetizione automatica (typematic): il C64 ha la sua
+    }
+
+    ScancodeMapping m;
+    if (!findMapping(key, &m)) {
         #ifdef DEBUG_KEYBOARD
-        //warning rilascio di un tasto non premuto
-        Serial.printf("Release of unpressed key: 0x%02X\n", scancode);
+        Serial.printf("Scancode not mapped: %s0x%02X\n", (key & 0x100) ? "E0 " : "", key & 0xFF);
         #endif
         return;
     }
-    
-    // RICOSTRUISCI matrice da ZERO senza interruzioni da altri timer
-    uint32_t irq_state = save_and_disable_interrupts();
-    
-    // Reset matrice
-    for (int i = 0; i < 8; i++) {
-        keyMatrix[i] = 0xFF;
+
+    if (logicalCount >= PS2_MAX_HELD) {
+        return;
     }
-    
-    // Ri-applica SOLO i tasti ancora nella lista
-    // no pressScancode() per evitare duplicati!
-    for (uint8_t i = 0; i < pressedCount; i++) {
-        uint8_t col, row;
-        if (findMapping(pressedKeys[i], &col, &row)) {
-            keyMatrix[col] &= ~(1 << row);
+    if (enqueueEvent(key, false)) {
+        logicalKeys[logicalCount++] = key;
+    }
+}
+
+void PS2Keyboard::releaseScancode(uint16_t key, uint32_t nowUs) {
+    (void)nowUs;
+    int idx = findLogical(key);
+    if (idx < 0) {
+        #ifdef DEBUG_KEYBOARD
+        Serial.printf("Release of unpressed key: %s0x%02X\n", (key & 0x100) ? "E0 " : "", key & 0xFF);
+        #endif
+        return;
+    }
+    if (!enqueueEvent(key, true)) {
+        return;   // coda piena: il tasto resta logicamente premuto, verra' ritentato al prossimo break
+    }
+    for (uint8_t j = (uint8_t)idx; j + 1 < logicalCount; j++) {
+        logicalKeys[j] = logicalKeys[j + 1];
+    }
+    logicalCount--;
+}
+
+void PS2Keyboard::rebuildMatrix() {
+    uint8_t m[8] = {0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF};
+
+    for (uint8_t i = 0; i < appliedCount; i++) {
+        m[appliedKeys[i].col] &= (uint8_t)~(1u << appliedKeys[i].row);
+        if (appliedKeys[i].flags & KF_SHIFT) {
+            m[1] &= (uint8_t)~(1u << 7);   // LEFT SHIFT
         }
     }
-    
+
+    uint32_t irq_state = save_and_disable_interrupts();
+    for (int i = 0; i < 8; i++) {
+        ps2Matrix[i] = m[i];
+    }
     __dmb();
-    __dsb();
-    
     restore_interrupts(irq_state);
-    
-    #ifdef DEBUG_KEYBOARD
-    Serial.printf("Release: 0x%02X (pressed: %d)\n", scancode, pressedCount);
-    #endif
+
+    matrixUpdateCount++;
 }
 
 uint8_t PS2Keyboard::scanKeyboard(uint8_t columnMask) {
+    // Letture di byte singoli: atomiche, nessun bisogno di disabilitare gli IRQ
+    // (che ritarderebbe il campionamento del clock PS/2).
     uint8_t result = 0xFF;
-    
-    uint32_t irq_state = save_and_disable_interrupts();
-    __dmb();
-    __dsb();
     
     for (int col = 0; col < 8; col++) {
         if (columnMask & (1 << col)) {
-            result &= keyMatrix[col];
+            result &= keyMatrix[col] & ps2Matrix[col];
         }
     }
-    
-    __dmb();
-    restore_interrupts(irq_state);
     
     return result;
 }

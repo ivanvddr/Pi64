@@ -29,12 +29,14 @@
 #include "SkipKeysUtils.h"
 #include "DiskService.h"
 #include "EmuCore.h"
+#include "PS2Keyboard.h"
 
 extern cpu  cpu;
 extern vic2 vic2;
 extern CIA1 cia1;
 extern CIA2 cia2;
 extern SID  sid;
+extern PS2Keyboard keyboard;
 
 static FramePacer pacer;
 static bool curPublish = true;
@@ -104,6 +106,10 @@ void emuLoop() {
 #endif
 
     // 4) servizi a bassa frequenza
+    // Tastiera PS/2: stesso core e stesso thread che legge la CIA1 (niente corse), ~2000 volte
+    // al secondo. La base tempi sono i cicli emulati (~1 us): la durata minima di pressione
+    // e' garantita in tempo C64 anche se l'emulazione rallenta.
+    keyboard.processKeys(16, g_emuCycles);
     joyPortService();
     diskService();                                   // BASIC: mount/eject D64 richiesti dal menu (core1)
 #if PROFILE_STATS
@@ -123,6 +129,11 @@ void emuLoop() {
           tot ? (unsigned)(100ULL * busyUs / tot) : 0, slices ? busyUs / slices : 0, maxSlice,
           g_audioFill, pacer.skipLevel(), g_presentUs, droppedFrames,
           audioOut.stats.guardTrips, audioOut.stats.fillerSamples);
+        Serial.printf("[kbd] edge=%u byte=%u err=%u glitch=%u ovf=%u coda=%u persi=%u\n",
+          (unsigned)PS2Keyboard::isrCallCount, (unsigned)PS2Keyboard::scancodeCount,
+          (unsigned)PS2Keyboard::frameErrors(), (unsigned)PS2Keyboard::glitches(),
+          (unsigned)PS2Keyboard::overflows(), (unsigned)PS2Keyboard::pendingEvents(),
+          (unsigned)PS2Keyboard::droppedEvents());
         waitUs = busyUs = maxSlice = slices = 0;
       }
 #endif

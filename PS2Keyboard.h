@@ -48,8 +48,14 @@ public:
     void setMode(PS2KeyboardMode mode);
     PS2KeyboardMode getMode() const { return currentMode; }
     
-    // Processing (chiamato da Core0 timer o Core1 loop)
-    void processKeys(uint8_t maxKeys = 2);
+    // Processing: decodifica gli scancode ricevuti e aggiorna la matrice PS/2.
+    // nowUs = base tempi per la durata minima di pressione (EmuCore passa i cicli
+    // emulati, ~1 us/ciclo, cosi' la durata e' garantita in tempo C64).
+    void processKeys(uint8_t maxKeys = 16);
+    void processKeys(uint8_t maxKeys, uint32_t nowUs);
+
+    // Rilascia tutti i tasti PS/2 (es. dopo reset/hot-plug della tastiera)
+    void releaseAll();
     
     // Loop Core1
     static void core1_entry();
@@ -57,14 +63,22 @@ public:
     // Scanning atomico per CIA1
     uint8_t scanKeyboard(uint8_t columnMask);
     
-    // Matrix accessibile (per VirtualKeyboard e test)
+    // Matrix accessibile (per VirtualKeyboard, SkipKeys e test)
     static volatile uint8_t keyMatrix[8];
+    // Matrice dei soli tasti PS/2 (scritta solo da processKeys). scanKeyboard()
+    // combina le due, cosi' il PS/2 non cancella i tasti della tastiera virtuale.
+    static volatile uint8_t ps2Matrix[8];
     static volatile bool processingEnabled;
     
     // DIAGNOSTICO: Contatori per debug
     static volatile uint32_t isrCallCount;
     static volatile uint32_t scancodeCount;
     static volatile uint32_t matrixUpdateCount;
+    static uint32_t frameErrors() { return PS2_getFrameErrors(); }
+    static uint32_t overflows() { return PS2_getOverflows(); }
+    static uint32_t glitches() { return PS2_getGlitches(); }
+    static uint8_t  pendingEvents();     // eventi in coda non ancora applicati alla matrice
+    static uint32_t droppedEvents();     // eventi persi a coda piena
     
 private:
     static int dataPin;
@@ -74,9 +88,11 @@ private:
     static PS2Keyboard* instance;
     
     // Gestione scancodes per multi-key
-    void handleScancode(uint8_t scancode);
-    void pressScancode(uint8_t scancode);
-    void releaseScancode(uint8_t scancode);
+    void handleScancode(uint8_t scancode, uint32_t nowUs);
+    void pressScancode(uint16_t key, uint32_t nowUs);
+    void releaseScancode(uint16_t key, uint32_t nowUs);
+    void applyQueuedEvents(uint32_t nowUs);
+    void rebuildMatrix();
     
     // Loop Core1
     void core1_loop();

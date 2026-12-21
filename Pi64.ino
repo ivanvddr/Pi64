@@ -336,9 +336,9 @@ void handleBasic() {
   Serial.println("BASIC: BALANCED quality mode");
   C64setup();
 
-  //RE-INIT PS/2 dopo Core1
-  Serial.println("RE-INIT PS/2 after core1 start...");
-  keyboard.begin(PS2_DATA_PIN, PS2_CLOCK_PIN, KB_LAYOUT);
+  // PS/2: niente piu' RE-INIT. Serviva solo perche' attachInterrupt() (pulsanti) sovrascriveva
+  // il callback GPIO del PS/2; ora il PS/2 usa un raw handler che convive con i pulsanti.
+  // Gli scancode vengono elaborati in emuLoop() (EmuCore.cpp), non piu' da un timer.
 
   // PRIORITA INTERRUPT GPIO
   // Su RP2040, IO_IRQ_BANK0 gestisce TUTTI i GPIO interrupt
@@ -349,14 +349,9 @@ void handleBasic() {
   
   Serial.println("GPIO interrupt priority set to 32 (HIGHER than video=64)");
 
-  add_repeating_timer_ms(10, keyboard_callback, NULL, &keyboard_timer);
-  irq_set_priority(TIMER_IRQ_1, 128);
-  Serial.println("Keyboard timer active at 100Hz");
-
   //VERIFICA
   Serial.println("Check interrupt priority:");
   Serial.printf("Video Timer (TIMER_IRQ_0):     %d\n", irq_get_priority(TIMER_IRQ_0));
-  Serial.printf("Keyboard Timer (TIMER_IRQ_1):  %d\n", irq_get_priority(TIMER_IRQ_1));
   Serial.printf("GPIO Bank0 (IO_IRQ_BANK0):     %d\n\n", irq_get_priority(IO_IRQ_BANK0));
 
   // Dischi D64: trap KERNAL del drive virtuale + servizio SD (core0) + menu FIRE+SKIP (core1).
@@ -787,8 +782,3 @@ void loop() {
 
 }
 
-bool keyboard_callback(struct repeating_timer *t) {
-    // Processa max 2 tasti per chiamata (evita lag)
-    keyboard.processKeys(4);
-    return true;
-}
