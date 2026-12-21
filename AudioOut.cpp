@@ -1,3 +1,11 @@
+/*
+ * Questo file fa parte del progetto Pi64.
+ *
+ * Copyright (C) 2025 Ivan Vettori
+ *
+ * Questo file è opera originale dell'autore e viene rilasciato
+ * sotto licenza GNU General Public License v3.0.
+ */
 #include "AudioOut.h"
 #include "AudioVolume.h"
 #include "pico/stdlib.h"
