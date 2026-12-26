@@ -200,7 +200,18 @@ HOT void vic2::writeRegister(uint8_t address, uint8_t value) {
             rasterIRQEnabled = (registers[0x1A] & 0x01) != 0;
             
             if (rasterLine == 0x30) denLatch |= getDEN();
-            checkBadLine();
+            {
+                // RC si azzera una sola volta per badline (ciclo 14 del VIC). Riscrivere $D011 durante
+                // una riga gia' trattata come badline (stesso YSCROLL: split di Commando) non deve
+                // azzerarlo di nuovo, altrimenti la riga di caratteri perde una linea e tutto lo
+                // schermo sotto (barra di stato) risulta sfasato di una riga di caratteri.
+                const bool wasBadline = badline;
+                const uint8_t rcBefore = rc;
+                checkBadLine();
+                if (wasBadline && badline) {
+                    rc = rcBefore;
+                }
+            }
             
             updateMemoryCache();
             break;
@@ -510,14 +521,14 @@ HOT void vic2::mode0(uint8_t* buffer, int y, uint16_t vc) {
         const uint8_t colorCode = bufferValid ? colorRamBuffer[x] :
                                   _cpu->colorram[(vc + x) & 0x3FF] & 0x0F;
         
-        // Gestione reverse: cursore O bit 7 del carattere
+        // Il VIC-II non ha un "reverse" hardware: i codici 128-255 sono altri 128 glifi del set.
+        // Nella ROM sono le copie invertite dei primi 128; un set ridefinito (Pac-Man, Commando)
+        // puo' contenere qualunque cosa. Si inverte solo il cursore simulato (simpleCursor).
         const bool isCursor = (cursorOnThisRow && x == cursorX);
-        bool isReverse = (charCode & 0x80) || isCursor;
-        charCode &= 0x7F;  // Maschera bit reverse
         
-        // Fetch pattern carattere dalla ROM/RAM
+        // Fetch pattern carattere dalla ROM/RAM (codice a 8 bit)
         uint8_t charByte = getCharsetByte(charCode, rc);
-        if (isReverse) charByte = ~charByte;
+        if (isCursor) charByte = ~charByte;
         
         // === RENDERING DIRETTO: 8 pixel -> 4 byte (COMPLETAMENTE UNROLLED) ===
         uint8_t* dst = dstBase + (x << 2);  // x * 4 (shift invece di moltiplicazione)
@@ -774,166 +785,31 @@ HOT void vic2::mode4(uint8_t* buffer, int y, uint16_t vc) {
 // MODE 5 - Invalid Text (ECM=1, BMM=0, MCM=1)
 // Su VIC-II reale: si comporta come Extended Color Text ma con glitch
 HOT void vic2::mode5(uint8_t* buffer, int y, uint16_t vc) {
-    // Modalità 5: simile a Extended Color Text (mode4) ma con comportamenti strani
-    uint8_t bgColors[4] = {
-        static_cast<uint8_t>(registers[0x21] & 0x0F),
-        static_cast<uint8_t>(registers[0x22] & 0x0F),
-        static_cast<uint8_t>(registers[0x23] & 0x0F),
-        static_cast<uint8_t>(registers[0x24] & 0x0F)
-    };
-    
-    int bufferOffset = y * (SCREEN_WIDTH >> 1);
-    uint8_t* dstBase = buffer + bufferOffset;
-    
-    for (int x = 0; x < 40; x++) {
-        // Fetch come in modalità Extended Color Text
-        uint8_t screenData = bufferValid ? videoMatrixBuffer[x] :
-                            getRawMemoryByte(getVideoMatrix() + vc + x);
-        uint8_t colorCode = bufferValid ? colorRamBuffer[x] :
-                           _cpu->colorram[(vc + x) & 0x3FF] & 0x0F;
-        
-        // In modalità 5, i bit 6-7 selezionano bg color, bit 0-5 char code
-        uint8_t bgColorIndex = (screenData >> 6) & 0x03;
-        uint8_t charCode = screenData & 0x3F;
-        
-        // Ma MCM=1 potrebbe influenzare l'interpretazione
-        // Su VIC reale, può mostrare glitch o pixel casuali
-        uint8_t bgColor = bgColors[bgColorIndex];
-        
-        // Fetch carattere (usa charset base)
-        uint8_t charByte = getCharsetByte(charCode, rc);
-        
-        // INVALID MODE: MCM=1 potrebbe far interpretare come multicolor
-        // ma ECM=1 normalmente disabilita multicolor. Su hardware reale,
-        // questo produce glitch.
-        
-        // renderizzo come Extended Color Text normale
-        // (questo funziona per molti giochi)
-        uint8_t* dst = dstBase + (x << 2);
-        
-        uint8_t p0 = (charByte & 0x80) ? colorCode : bgColor;
-        uint8_t p1 = (charByte & 0x40) ? colorCode : bgColor;
-        *dst++ = (p0 << 4) | p1;
-        
-        uint8_t p2 = (charByte & 0x20) ? colorCode : bgColor;
-        uint8_t p3 = (charByte & 0x10) ? colorCode : bgColor;
-        *dst++ = (p2 << 4) | p3;
-        
-        uint8_t p4 = (charByte & 0x08) ? colorCode : bgColor;
-        uint8_t p5 = (charByte & 0x04) ? colorCode : bgColor;
-        *dst++ = (p4 << 4) | p5;
-        
-        uint8_t p6 = (charByte & 0x02) ? colorCode : bgColor;
-        uint8_t p7 = (charByte & 0x01) ? colorCode : bgColor;
-        *dst++ = (p6 << 4) | p7;
-    }
+    // Modo non valido (ECM+MCM): sul VIC-II reale tutti i pixel del display sono NERI.
+    // I giochi lo usano per oscurare righe durante gli split (Commando: $D011 = $77).
+    // Solo gli sprite restano visibili.
+    (void)vc;
+    memset(buffer + y * (SCREEN_WIDTH >> 1), 0x00, SCREEN_WIDTH >> 1);
 }
 
 
 // MODE 6 - Invalid Bitmap 1 (ECM=1, BMM=1, MCM=0)
 HOT void vic2::mode6(uint8_t* buffer, int y, uint16_t vc) {
-    // Simile a Standard Bitmap (mode2) ma con ECM=1
-    uint16_t bitmapBase = getBitmapBase();
-    
-    int bufferOffset = y * (SCREEN_WIDTH >> 1);
-    uint8_t* dstBase = buffer + bufferOffset;
-    
-    for (int x = 0; x < 40; x++) {
-        uint8_t screenData = bufferValid ? videoMatrixBuffer[x] :
-                            getRawMemoryByte(getVideoMatrix() + vc + x);
-        
-        // In modalità bitmap, screenData contiene i colori
-        uint8_t fgColor = (screenData >> 4) & 0x0F;
-        uint8_t bgColor = screenData & 0x0F;
-        
-        // Ma ECM=1 potrebbe alterare l'interpretazione
-        // Per sicurezza, usiamo i colori di background estesi
-        uint8_t bgColors[4] = {
-            static_cast<uint8_t>(registers[0x21] & 0x0F),
-            static_cast<uint8_t>(registers[0x22] & 0x0F),
-            static_cast<uint8_t>(registers[0x23] & 0x0F),
-            static_cast<uint8_t>(registers[0x24] & 0x0F)
-        };
-        
-        // Seleziona bg color in base ai bit alti?
-        uint8_t bgColorIndex = (screenData >> 6) & 0x03;
-        bgColor = bgColors[bgColorIndex];
-        
-        uint16_t bitmapAddr = bitmapBase + (vc + x) * 8 + rc;
-        uint8_t bitmapByte = getRawMemoryByte(bitmapAddr);
-        
-        uint8_t* dst = dstBase + (x << 2);
-        
-        // Rendering standard bitmap
-        uint8_t p0 = (bitmapByte & 0x80) ? fgColor : bgColor;
-        uint8_t p1 = (bitmapByte & 0x40) ? fgColor : bgColor;
-        *dst++ = (p0 << 4) | p1;
-        
-        uint8_t p2 = (bitmapByte & 0x20) ? fgColor : bgColor;
-        uint8_t p3 = (bitmapByte & 0x10) ? fgColor : bgColor;
-        *dst++ = (p2 << 4) | p3;
-        
-        uint8_t p4 = (bitmapByte & 0x08) ? fgColor : bgColor;
-        uint8_t p5 = (bitmapByte & 0x04) ? fgColor : bgColor;
-        *dst++ = (p4 << 4) | p5;
-        
-        uint8_t p6 = (bitmapByte & 0x02) ? fgColor : bgColor;
-        uint8_t p7 = (bitmapByte & 0x01) ? fgColor : bgColor;
-        *dst++ = (p6 << 4) | p7;
-    }
+    // Modo non valido (ECM+BMM): sul VIC-II reale tutti i pixel del display sono NERI.
+    // I giochi lo usano per oscurare righe durante gli split (Commando: $D011 = $77).
+    // Solo gli sprite restano visibili.
+    (void)vc;
+    memset(buffer + y * (SCREEN_WIDTH >> 1), 0x00, SCREEN_WIDTH >> 1);
 }
 
 
 // MODE 7 - Invalid Bitmap 2 (ECM=1, BMM=1, MCM=1)
 HOT void vic2::mode7(uint8_t* buffer, int y, uint16_t vc) {
-    // Simile a Multicolor Bitmap (mode3) ma con ECM=1
-    uint8_t bgColor = registers[0x21] & 0x0F;
-    uint16_t bitmapBase = getBitmapBase();
-    
-    int bufferOffset = y * (SCREEN_WIDTH >> 1);
-    uint8_t* dstBase = buffer + bufferOffset;
-    
-    for (int x = 0; x < 40; x++) {
-        uint8_t screenData = bufferValid ? videoMatrixBuffer[x] :
-                            getRawMemoryByte(getVideoMatrix() + vc + x);
-        uint8_t colorData = bufferValid ? colorRamBuffer[x] :
-                           _cpu->colorram[(vc + x) & 0x3FF] & 0x0F;
-        
-        // Usa i 4 colori estesi
-        uint8_t bgColors[4] = {
-            static_cast<uint8_t>(registers[0x21] & 0x0F),
-            static_cast<uint8_t>(registers[0x22] & 0x0F),
-            static_cast<uint8_t>(registers[0x23] & 0x0F),
-            static_cast<uint8_t>(registers[0x24] & 0x0F)
-        };
-        
-        uint8_t color0 = bgColors[0];  // $D021
-        uint8_t color1 = (screenData >> 4) & 0x0F;  // Hi-nibble
-        uint8_t color2 = screenData & 0x0F;         // Lo-nibble
-        uint8_t color3 = colorData;                 // Color RAM
-        
-        uint16_t bitmapAddr = bitmapBase + (vc + x) * 8 + rc;
-        uint8_t bitmapByte = getRawMemoryByte(bitmapAddr);
-        
-        uint8_t* dst = dstBase + (x << 2);
-        
-        // Multicolor bitmap (4 pixel pairs)
-        uint8_t idx0 = (bitmapByte >> 6) & 0x03;
-        uint8_t c0 = (idx0 == 0) ? color0 : (idx0 == 1) ? color1 : (idx0 == 2) ? color2 : color3;
-        *dst++ = (c0 << 4) | c0;
-        
-        uint8_t idx1 = (bitmapByte >> 4) & 0x03;
-        uint8_t c1 = (idx1 == 0) ? color0 : (idx1 == 1) ? color1 : (idx1 == 2) ? color2 : color3;
-        *dst++ = (c1 << 4) | c1;
-        
-        uint8_t idx2 = (bitmapByte >> 2) & 0x03;
-        uint8_t c2 = (idx2 == 0) ? color0 : (idx2 == 1) ? color1 : (idx2 == 2) ? color2 : color3;
-        *dst++ = (c2 << 4) | c2;
-        
-        uint8_t idx3 = bitmapByte & 0x03;
-        uint8_t c3 = (idx3 == 0) ? color0 : (idx3 == 1) ? color1 : (idx3 == 2) ? color2 : color3;
-        *dst++ = (c3 << 4) | c3;
-    }
+    // Modo non valido (ECM+BMM+MCM): sul VIC-II reale tutti i pixel del display sono NERI.
+    // I giochi lo usano per oscurare righe durante gli split (Commando: $D011 = $77).
+    // Solo gli sprite restano visibili.
+    (void)vc;
+    memset(buffer + y * (SCREEN_WIDTH >> 1), 0x00, SCREEN_WIDTH >> 1);
 }
 
 
