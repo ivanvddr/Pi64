@@ -143,6 +143,7 @@
 
 // variabili di supporto
 int32_t clockgoal6502 = 0;
+static bool nmiLinePrev = false;    // stato precedente della linea NMI (rilevazione del fronte)
 // Penalità (page-cross e branch preso/attraversamento pagina) accumulate
 // durante l'esecuzione dell'istruzione corrente, azzerata ad ogni fetch e
 // sommata al costo base una sola volta in execCPU() (vedi fix #4 in testa
@@ -643,15 +644,22 @@ HOT void cpu::irq() {
 
 HOT int cpu::execCPU(int tickcount) {
     clockgoal6502 = tickcount;
+    g_cpuExecTick = tickcount;      // con clockgoal6502 da' il ciclo esatto delle scritture SID
     int realtickcount = 0;
 
     while (clockgoal6502 > 0) {
         // Controllo NMI/IRQ ad OGNI istruzione (vedi fix #3 in testa al
         // file: prima si controllava ogni 8 istruzioni, impreciso per i
         // raster IRQ del VIC-II usati per gli split-screen).
-        if (_cia2 && _cia2->hasNMI()) {
-            nmi();
-            realtickcount += 7;
+        // NMI sul FRONTE (come il 6510): scatta una volta quando la linea della CIA2 si
+        // attiva e non di nuovo finche' il programma non la libera leggendo $DD0D.
+        if (_cia2) {
+            const bool nmiLine = _cia2->hasNMI();
+            if (nmiLine && !nmiLinePrev) {
+                nmi();
+                realtickcount += 7;
+            }
+            nmiLinePrev = nmiLine;
         }
 
         if (!(cpustatus & FLAG_INTERRUPT)) {
@@ -661,11 +669,11 @@ HOT int cpu::execCPU(int tickcount) {
                 irq_pending = true;
             }
 
+            // Linea IRQ della CIA1 a livello. NON leggere $DC0D qui: la lettura azzera i flag
+            // e il gestore IRQ del programma non riconoscerebbe piu' la sorgente (player musicali
+            // su timer CIA che testano $DC0D). La linea si libera quando il programma legge $DC0D.
             if (_cia1 && !irq_pending && _cia1->hasIRQ()) {
-                uint8_t cia1_icr = _cia1->read(0x0D);
-                if (cia1_icr & 0x80) {
-                    irq_pending = true;
-                }
+                irq_pending = true;
             }
 
             if (irq_pending) {

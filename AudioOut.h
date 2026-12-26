@@ -33,7 +33,8 @@ public:
   // Va chiamata sul core che chiamera' service()/freeRun(): l'IRQ DMA dell'audio gira su quel core.
   bool begin();
   HOT uint32_t fillFrames();
-  HOT void pumpSid(SID& sid, uint32_t n);
+  // filler = campioni di riempimento senza tempo emulato (guardrail): l'orologio del SID non avanza
+  HOT void pumpSid(SID& sid, uint32_t n, bool filler = false);
   // Produce audio in proporzione ai cicli emulati + guardrail anti-underrun. Aggiorna g_audioFill.
   HOT void service(SID& sid);
   // SID player: produce solo in base al riempimento del ring (non ritorna)
@@ -49,5 +50,8 @@ private:
   uint64_t _acc = 0;
   uint32_t _lastCycles = 0;
   uint32_t _pending = 0;
+  // Ciclo emulato a cui corrisponde il prossimo campione regolare (per la coda di scritture SID)
+  uint32_t _posCycles = 0;
+  uint32_t _posFrac = 0;      // resto in unita' di 1/SID_SAMPLE_RATE di ciclo
 };
 extern AudioOut audioOut;

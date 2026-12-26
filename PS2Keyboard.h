@@ -43,6 +43,7 @@ public:
     // Selezione layout runtime
     void setLayout(PS2KeyboardLayout layout);
     PS2KeyboardLayout getLayout() const { return currentLayout; }
+    static PS2KeyboardLayout getLayoutStatic() { return currentLayout; }   // usata dalla mappa scancode -> C64
     
     // Gestione modalità
     void setMode(PS2KeyboardMode mode);

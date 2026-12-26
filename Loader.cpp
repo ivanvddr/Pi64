@@ -697,9 +697,10 @@ void Loader::inizializzaSID(uint8_t songNumber) {
     _cpu->sp = 0xFD;
     _cpu->cpustatus = 0x24;
     
-    // Push return address
+    // Indirizzo di ritorno sullo stack: RTS riprende da indirizzo+1, quindi si mette $EAE9
+    // perche' la fine dell'init si riconosca a PC = $EAEA
     _cpu->mem_write(0x01FF, 0xEA);
-    _cpu->mem_write(0x01FE, 0xEA);
+    _cpu->mem_write(0x01FE, 0xE9);
     _cpu->sp = 0xFD;
     
     _cpu->pc = initAddr;
@@ -710,6 +711,13 @@ void Loader::inizializzaSID(uint8_t songNumber) {
     uint32_t same_pc_count = 0;
     
     while (cycles < 100000) {
+        // Fine dell'init (prima degli stub KERNAL: $EAEA e' nell'area $E000+)
+        if (_cpu->pc == 0xEAEA) {
+            Serial.printf("Init completed in %d cycles\n", cycles);
+            _sidPlaying = true;
+            return;
+        }
+        
         // Stub KERNAL calls
         if (_cpu->pc >= 0xE000) {
             switch (_cpu->pc) {
@@ -745,13 +753,6 @@ void Loader::inizializzaSID(uint8_t songNumber) {
             
             cycles++;
             continue;
-        }
-        
-        // Check return
-        if (_cpu->pc == 0xEAEA) {
-            Serial.printf("Init completed in %d cycles\n", cycles);
-            _sidPlaying = true;
-            return;
         }
         
         // Detect loop infinito
@@ -822,22 +823,43 @@ void Loader::tickSID() {
     uint16_t saved_pc = _cpu->pc;
     uint8_t saved_sp = _cpu->sp;
     
+    // Indirizzo di ritorno $EBEA: RTS riprende da indirizzo+1 = $EBEB, che segna la fine del play.
+    // (Prima si metteva $EBEB e si aspettava $EBEB: la fine non veniva mai riconosciuta, il ciclo
+    // girava fino al timeout di ~20 ms e il timer, che conta da fine callback, scendeva a ~25 Hz:
+    // brani a meta' velocita'.)
     _cpu->mem_write(0x01FF, 0xEB);
-    _cpu->mem_write(0x01FE, 0xEB);
+    _cpu->mem_write(0x01FE, 0xEA);
     _cpu->sp = 0xFD;
     _cpu->pc = playAddr;
+    _cpu->cpustatus |= 0x04;        // come in un IRQ: interrupt mascherati durante il play
     
-    // Esegui play - TIMEOUT ALTO, NO LOG
-    uint32_t t0 = time_us_32();
+    // Limite in cicli EMULATI (un frame PAL = 19656 cicli; i player stanno ben sotto), con un
+    // limite di sicurezza in tempo reale per non bloccare mai il timer.
+    const uint32_t maxCycles = 40000;
     uint32_t cycles = 0;
-    while ((time_us_32() - t0) < 19990 && _cpu->pc != 0xEBEB) {
-      _cpu->execCPU(1);
-      cycles++;
+    uint32_t t0 = time_us_32();
+    while (_cpu->pc != 0xEBEB && cycles < maxCycles) {
+        cycles += (uint32_t)_cpu->execCPU(1);
+        if ((cycles & 0x3FF) < 8 && (time_us_32() - t0) > 15000) break;
     }
+    _sidPlayCounter++;
     
     // Ripristina
     _cpu->pc = saved_pc;
     _cpu->sp = saved_sp;
+}
+
+// Periodo della routine play in microsecondi, dall'header PSID: bit "speed" del brano a 0 = 50 Hz
+// (VBI PAL), a 1 = timer A della CIA1 come lo ha programmato l'init (default KERNAL ~60 Hz).
+uint32_t Loader::getSIDPlayPeriodUs() const {
+    if (!_sidCaricato) return 20000;
+    const uint32_t speed = swapBytes32(_sidHeader.speed);
+    const uint8_t bit = _sidCurrentSong < 32 ? (uint8_t)_sidCurrentSong : 31;
+    const bool rsid = strncmp(_sidHeader.magicID, "RSID", 4) == 0;
+    if (!rsid && !((speed >> bit) & 1u)) return 20000;           // 50 Hz
+    uint32_t latch = (_cpu && _cpu->_cia1) ? _cpu->_cia1->timerALatch() : 0x4025;
+    if (latch < 0x0400) latch = 0x4025;                          // valore implausibile: 60 Hz
+    return (uint32_t)(((uint64_t)(latch + 1u) * 1000000ull) / 985248ull);
 }
 
 void Loader::stopSID() {

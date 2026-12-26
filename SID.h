@@ -21,19 +21,52 @@
 #include "SID_shared.h"
 #include <Arduino.h>
 
+// PolyBLEP: riduce l'aliasing di dente di sega, pulse e hard sync (1 = attivo).
+// Costo: pochi confronti per voce per campione + ~20 operazioni per ogni fronte.
+#ifndef SID_POLYBLEP
+#define SID_POLYBLEP 1
+#endif
+
+// Offset DC del mixer (come sul 6581): il registro volume $D418 lo moltiplica, cosi' i
+// campioni digitalizzati suonati scrivendo il volume diventano udibili. 0 = disattivato.
+// Escursione massima di un digi = SID_DIGI_DC * 15/16. Sul 6581 l'offset DC delle tre voci
+// rende i digi forti circa quanto una voce piena (escursione ~16000 dopo il mix): 16384 la
+// riproduce. Abbassare (es. 8192) se le voci digitalizzate risultano troppo forti.
+#ifndef SID_DIGI_DC
+#define SID_DIGI_DC 16384
+#endif
+
+// Oltre questo anticipo (cicli) una scrittura in coda non e' plausibile: si riallinea l'orologio
+#define SID_QUEUE_MAX_LEAD 200000
+
+
+// Stati dell'inviluppo (come nel chip: decay e sustain sono un unico stato)
+enum : uint8_t {
+    ENV_ATTACK = 0,
+    ENV_DECAY_SUSTAIN = 1,
+    ENV_RELEASE = 3
+};
 
 struct Voice {
-    uint32_t phase;
-    uint32_t inc;
+    uint32_t phase;          // accumulatore a 24 bit (bit 0..23)
+    uint32_t inc;            // incremento per campione, in unita' dell'accumulatore
     uint16_t freqReg;
     uint16_t pwReg;
     uint8_t ctrl;
     uint8_t ad;
     uint8_t sr;
-    uint16_t env;
+    uint16_t env;            // contatore d'inviluppo a 8 bit (0..255), come nel chip
     uint8_t envState;
-    uint16_t rate_counter;
-    mutable uint32_t lfsr;
+    uint16_t rate_counter;   // contatore di rate a 15 bit, in cicli C64
+    uint8_t expCounter;      // contatore esponenziale (decay/release)
+    uint8_t expPeriod;       // 1, 2, 4, 8, 16, 30 secondo il livello
+    bool holdZero;           // inviluppo fermo a 0 fino al prossimo attack
+    bool msbRise;            // il bit 23 dell'accumulatore e' salito in questo campione
+    mutable uint32_t lfsr;   // registro del noise a 23 bit
+    // PolyBLEP
+    int32_t  blepHeld;       // campione precedente (uscita DAC), corretto prima di uscire
+    uint32_t blepRecip;      // reciproco di (inc >> blepShift), Q28: frazioni senza divisioni
+    uint8_t  blepShift;
 };
 
 struct FilterState {
@@ -55,6 +88,11 @@ public:
     
     void reset();
     void begin(uint32_t fs = SID_SAMPLE_RATE);
+    
+    // Coda delle scritture: AudioOut dice a quale ciclo emulato corrisponde il prossimo
+    // campione (alignClock) e se i campioni sono di riempimento senza tempo emulato (frozen).
+    inline void alignClock(uint32_t cycle) { sidClock = cycle; }
+    inline void setTimelineFrozen(bool frozen) { timelineFrozen = frozen; }
     void initPWM(uint8_t audio_pin);
     
     // cambia modalita a runtime
@@ -92,11 +130,20 @@ private:
     // modulazione PWM
     uint slice_num;
     
-    // ADSR step tables
-    uint16_t atkStep[16];
-    uint16_t decRelStep[16];
-    uint16_t atkPeriod[16];     // v3: RATE_PERIODS/100 precalcolato (niente divisioni per campione)
-    uint16_t decRelPeriod[16];  // v3: RATE_PERIODS/50 precalcolato
+    // Cicli C64 per campione in virgola fissa Q16 (~44.68 a 22050 Hz) e resto accumulato
+    uint32_t cyclesPerSampleQ16;
+    uint32_t cycleAccQ16;
+    uint32_t sampleCycles;      // cicli C64 del campione corrente (44 o 45)
+    
+    // Coda delle scritture
+    uint32_t sidClock;          // ciclo emulato all'inizio del campione corrente
+    bool     timelineFrozen;    // campioni di riempimento: l'orologio non avanza
+    uint8_t  syncCounter;       // percorso classico (SID player): lettura ogni syncInterval campioni
+    
+    // Uscita: passa-alto ~16 Hz (condensatore d'uscita del C64), toglie DC e offset dei digi
+    int32_t  dcX1, dcY1;
+    int32_t  dcR;               // coefficiente Q15
+    int32_t  dacSwing;          // dacLut[4095] - dacLut[0]: ampiezza di un salto completo
     int16_t  dacLut[4096];      // v3: DAC gia' scalato a int16 (8 KB in RAM, 16 KB di tabella in flash non letta piu')
     
     // Anti-aliasing
@@ -111,6 +158,9 @@ private:
     void recalcPhaseInc(int i);
     void updateFilterCoeff();
     void syncFromSharedRegs();
+    void writeReg(uint8_t reg, uint8_t value);   // applica subito una scrittura a un registro
+    void serviceRegisterWrites();                // prima di ogni campione: coda o percorso classico
+    int32_t outputStage(int32_t mix, uint8_t vol); // offset DC, volume, passa-alto
     
     // audioTick 
     int16_t audioTick_Full();      // Massima qualita
@@ -118,21 +168,24 @@ private:
     int16_t audioTick_Fast();      // Minimo overhead
     
     // generazioni forme onda (comune a tutte le modalita)
-    inline uint16_t triWave(uint32_t ph) const;
+    inline uint16_t triWave(int i) const;              // con ring modulation
     inline uint16_t sawWave(uint32_t ph) const;
-    inline uint16_t pulseWave(uint32_t ph, uint16_t pw) const;
-    uint16_t noiseWave(Voice& vv) const;
-    uint16_t combinedWave(uint32_t ph, uint16_t pw, uint8_t ctrl) const;
+    inline uint16_t pulseWave(uint32_t ph, uint16_t pw, uint8_t ctrl) const;
+    inline uint16_t noiseWave(const Voice& vv) const;  // uscita del registro (mantenuta tra i clock)
+    uint16_t voiceWave(int i) const;                    // forma d'onda selezionata (anche combinata)
     
     // DAC
     inline int16_t waveToDac(uint16_t wave) const;
     
-    // Voice rendering (comune)
-    int16_t renderVoice(int i, int16_t modTri, bool modMSBRise);
+    // Voice rendering (comune): oscillatori, sync, noise, inviluppi, OSC3/ENV3
+    void renderVoices(int16_t out[3]);
     
-    // ADSR - 2 versioni
-    void updateADSR(int i);           // Full (chiamato da FULL)
-    void updateADSR_Fast(int i);      // Fast-path (chiamato da BALANCED/FAST)
+    // PolyBLEP: frazione di campione trascorsa da un fronte (Q16) e livello DAC del dente/pulse
+    inline uint32_t blepFraction(const Voice& vv, uint32_t excess) const;
+    inline int32_t blepLevel(const Voice& vv, uint32_t pos) const;
+    
+    // ADSR (fedele al chip: rate counter a 15 bit, contatore esponenziale)
+    void updateADSR(int i, uint32_t cycles);
     
     // filtri - 3 versioni
     int16_t applyMultiFilter_Full(int32_t sum);      // 64-bit math

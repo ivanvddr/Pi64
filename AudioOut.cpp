@@ -26,6 +26,8 @@ bool AudioOut::begin() {
     return false;
   }
   _lastCycles = g_emuCycles;
+  _posCycles = _lastCycles;
+  _posFrac = 0;
   Serial.printf(AUDIO_OUT_NAME " ok: %d Hz, ring %d frames\n", SID_SAMPLE_RATE, I2S_RING_FRAMES);
   return true;
 }
@@ -37,8 +39,16 @@ HOT uint32_t AudioOut::fillFrames() {
   return fill < 0 ? 0 : (uint32_t)fill;
 }
 
-HOT void AudioOut::pumpSid(SID& sid, uint32_t n) {
+HOT void AudioOut::pumpSid(SID& sid, uint32_t n, bool filler) {
   int16_t st[64];                       // 32 frame stereo per giro
+  // Allinea l'orologio del SID al ciclo emulato del primo campione di questo blocco
+  sid.setTimelineFrozen(filler);
+  if (!filler) {
+    sid.alignClock(_posCycles);
+    const uint32_t num = n * (uint32_t)C64_CLOCK_HZ + _posFrac;   // n <= 64: nessun overflow
+    _posCycles += num / SID_SAMPLE_RATE;
+    _posFrac = num % SID_SAMPLE_RATE;
+  }
   while (n) {
     uint32_t freeFrames = (uint32_t)(_out.availableForWrite() >> 2);
     uint32_t chunk = n > 32 ? 32 : n;
@@ -82,7 +92,7 @@ HOT void AudioOut::service(SID& sid) {
   //    a raffica: rallenta, ma suono pulito e intonazione corretta.
   if (fill < AUDIO_CRIT_FRAMES) {
     uint32_t need = AUDIO_LOW_FRAMES - fill;
-    pumpSid(sid, need);
+    pumpSid(sid, need, true);
     stats.fillerSamples += need;
     stats.guardTrips++;
     fill += need;

@@ -71,7 +71,7 @@ static const ScancodeMapping scancodeMap[] = {
     {0x22, 2, 7, 0}, {0x21, 2, 4, 0}, {0x2A, 3, 7, 0}, {0x32, 3, 4, 0}, {0x31, 4, 7, 0},
     {0x3A, 4, 4, 0},
 
-    // Simboli (posizioni su tastiera IT)
+    // Simboli (posizioni su tastiera IT; con KB_LAYOUT = PS2_LAYOUT_US vale prima scancodeMapUS)
     {0x29, 7, 4, 0},   // SPACE
     {0x41, 5, 7, 0},   // ,
     {0x49, 5, 4, 0},   // .
@@ -123,9 +123,35 @@ static const ScancodeMapping extScancodeMap[] = {
     {0x14, 7, 5, 0},          // CTRL dx          -> C=
 };
 
+// Layout inglese (US/UK): stessi tasti per posizione, ma i tasti di punteggiatura danno il
+// simbolo C64 scritto sul tasto quando esiste (; ' - = [ ] \). Senza SHIFT:
+//   -  -> -      =  -> =      [  -> @      ]  -> *      \  -> +
+//   ;  -> ;      '  -> :      `  -> <-     ,  .  /  invariati
+// Con SHIFT valgono i simboli del C64 (es. SHIFT+2 = ", SHIFT+; = ]), come sulla tastiera originale.
+// Gli altri tasti usano la tabella principale (comune ai due layout).
+static const ScancodeMapping scancodeMapUS[] = {
+    {0x4E, 5, 3, 0},   // - _      -> -
+    {0x55, 6, 5, 0},   // = +      -> =
+    {0x54, 5, 6, 0},   // [ {      -> @
+    {0x5B, 6, 1, 0},   // ] }      -> *
+    {0x5D, 5, 0, 0},   // \ |      -> +   (il '\' non esiste sul C64; '+' sarebbe altrimenti irraggiungibile)
+    {0x4C, 6, 2, 0},   // ; :      -> ;
+    {0x52, 5, 5, 0},   // ' "      -> :
+    {0x0E, 7, 1, 0},   // ` ~      -> <-
+    {0x4A, 6, 7, 0},   // / ?      -> /
+};
+
 static bool findMapping(uint16_t key, ScancodeMapping* out) {
     const bool ext = (key & 0x100) != 0;
     const uint8_t code = (uint8_t)(key & 0xFF);
+    if (!ext && PS2Keyboard::getLayoutStatic() == PS2_LAYOUT_US) {
+        for (size_t i = 0; i < sizeof(scancodeMapUS) / sizeof(ScancodeMapping); i++) {
+            if (scancodeMapUS[i].scancode == code) {
+                *out = scancodeMapUS[i];
+                return true;
+            }
+        }
+    }
     const ScancodeMapping* table = ext ? extScancodeMap : scancodeMap;
     const size_t count = ext ? (sizeof(extScancodeMap) / sizeof(ScancodeMapping))
                              : (sizeof(scancodeMap) / sizeof(ScancodeMapping));

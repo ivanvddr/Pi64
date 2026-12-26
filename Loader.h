@@ -140,6 +140,7 @@ public:
 
     void inizializzaSID(uint8_t songNumber = 0);
     void tickSID();
+    uint32_t getSIDPlayPeriodUs() const;   // periodo del play (50 Hz o timer CIA1)
     void stopSID();
     
     const char* getSIDName() const { return _sidHeader.name; }

@@ -49,7 +49,7 @@ private:
     uint8_t sdCSPin;
     FSType currentFS;
     char browserPath[20] = {0};
-    char browserExt[4] = {0};
+    char browserExt[8] = {0};    // ".prg" + terminatore = 5 byte (prima 4: sforava di un byte)
     
     const unsigned short* logo;
     int logoWidth;

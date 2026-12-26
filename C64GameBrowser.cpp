@@ -307,7 +307,7 @@ void C64GameBrowser::setPath(const char* cpath) {
 }
 
 void C64GameBrowser::setFileExt(const char* fext) {
-  sprintf(browserExt, "%s", fext);
+  snprintf(browserExt, sizeof(browserExt), "%s", fext);
 }
 
 // Selezione gioco

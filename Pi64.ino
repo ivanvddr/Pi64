@@ -129,9 +129,10 @@ void sidPlayer_core1_entry() {
 // v2: video_callback rimosso, le raster line girano in emuLoop() su core0.
 
 bool sidPlayer_callback(repeating_timer_t *rt) {
-    uint32_t t0 = time_us_32();
     loader.tickSID();
-    uint32_t dt = time_us_32() - t0;
+    // Periodo negativo = tempo fra due PARTENZE della callback (frequenza esatta, indipendente
+    // dalla durata del play). Si ricalcola a ogni giro: un cambio di brano puo' cambiarlo.
+    rt->delay_us = -(int64_t)loader.getSIDPlayPeriodUs();
     return true;
 }
 
@@ -602,8 +603,9 @@ void handleSidPlayer() {
         delay(200);
 
         // Core0: timer a 50Hz per routine play
-        add_repeating_timer_ms(20, sidPlayer_callback, NULL, &sidplayer_timer);
-        Serial.println("SID Player active - playback at 50Hz");
+        // Periodo negativo: 20 ms fra le partenze (50 Hz esatti), non 20 ms dopo la fine del play
+        add_repeating_timer_us(-(int64_t)loader.getSIDPlayPeriodUs(), sidPlayer_callback, NULL, &sidplayer_timer);
+        Serial.printf("SID Player active - play every %u us\n", (unsigned)loader.getSIDPlayPeriodUs());
 
         //prepara lo schermo con le informazioni sul brano
         tft.fillScreen(TFT_BLACK);

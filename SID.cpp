@@ -16,6 +16,9 @@
 #include "hardware/pwm.h"
 #include "hardware/clocks.h"
 
+// Voce sorgente di sync e ring modulation: 0 <- 2, 1 <- 0, 2 <- 1
+static const uint8_t SYNC_SRC[3] = {2, 0, 1};
+
 // rate periods (invariati)
 const uint16_t SID::RATE_PERIODS[16] = {
     9, 32, 63, 95, 149, 220, 267, 313,
@@ -32,9 +35,18 @@ SID::SID() {
 void SID::reset() {
     for (int i = 0; i < 3; ++i) {
         v[i] = Voice();
-        v[i].lfsr = 0x7FFFFF;
-        v[i].envState = 3;
+        v[i].lfsr = 0x7FFFF8;          // valore di reset del registro noise (reSID)
+        v[i].envState = ENV_RELEASE;
+        v[i].holdZero = true;
+        v[i].expPeriod = 1;
     }
+    cycleAccQ16 = 0;
+    sampleCycles = 44;
+    sidClock = 0;
+    timelineFrozen = false;
+    syncCounter = 0;
+    dcX1 = dcY1 = 0;
+    dcR = 32619;
     
     filter = FilterState();
     fcLo = fcHi = resFilt = modeVol = 0;
@@ -51,19 +63,12 @@ void SID::begin(uint32_t fs) {
     sampleRate = fs ? fs : SID_SAMPLE_RATE;
     PHASE_K = ((uint64_t)C64_CLOCK_HZ << 16) / (uint64_t)sampleRate;
     
-    for (int i = 0; i < 16; ++i) {
-        uint32_t cycles = RATE_PERIODS[i];
-        uint32_t samples = (cycles * sampleRate) / C64_CLOCK_HZ;
-        if (samples == 0) samples = 1;
-        
-        atkPeriod[i]    = RATE_PERIODS[i] / 100;
-        decRelPeriod[i] = RATE_PERIODS[i] / 50;
-        atkStep[i] = 4095 / samples;
-        decRelStep[i] = 4095 / samples;
-        
-        if (atkStep[i] == 0) atkStep[i] = 1;
-        if (decRelStep[i] == 0) decRelStep[i] = 1;
-    }
+    // Cicli C64 per campione (Q16): l'inviluppo avanza in cicli veri, come nel chip
+    cyclesPerSampleQ16 = (uint32_t)(((uint64_t)C64_CLOCK_HZ << 16) / sampleRate);
+    cycleAccQ16 = 0;
+    // Passa-alto a ~16 Hz: R = 1 - 2*pi*16/fs, in Q15 (2*pi*32768 = 205887)
+    dcR = 32768 - (int32_t)((205887u * 16u + sampleRate / 2) / sampleRate);
+    dcX1 = dcY1 = 0;
     
     for (int i = 0; i < 4096; ++i) {
         int32_t scaled = (int32_t)(DAC_TABLE[i] >> 2) - 16384;
@@ -71,6 +76,7 @@ void SID::begin(uint32_t fs) {
         if (scaled < -32768) scaled = -32768;
         dacLut[i] = (int16_t)scaled;
     }
+    dacSwing = (int32_t)dacLut[4095] - (int32_t)dacLut[0];
 
     for (int i = 0; i < 3; ++i) recalcPhaseInc(i);
     updateFilterCoeff();
@@ -136,25 +142,16 @@ HOT int16_t SID::audioTick() {
 
 // VERSIONE 1: full
 HOT int16_t SID::audioTick_Full() {
-    // Sync ogni 22 sample
-    static uint8_t sync_counter = 0;
-    if (++sync_counter >= syncInterval ) {
-        sync_counter = 0;
-        syncFromSharedRegs();
-    }
+    // Scritture ai registri (coda con il ciclo emulato, o percorso classico)
+    serviceRegisterWrites();
     
-    // rendering voci
-    int16_t tri0 = (int16_t)triWave(v[0].phase) - 2048;
-    int16_t tri1 = (int16_t)triWave(v[1].phase) - 2048;
-    int16_t tri2 = (int16_t)triWave(v[2].phase) - 2048;
+    // rendering voci (oscillatori, sync, ring, noise, inviluppi)
+    int16_t out[3];
+    renderVoices(out);
     
-    int16_t o0 = renderVoice(0, tri2, false);
-    int16_t o1 = renderVoice(1, tri0, false);
-    int16_t o2 = renderVoice(2, tri1, false);
-    
-    o0 = o0 - (o0 >> 2);
-    o1 = o1 - (o1 >> 2);
-    o2 = o2 - (o2 >> 2);
+    int16_t o0 = out[0] - (out[0] >> 2);
+    int16_t o1 = out[1] - (out[1] >> 2);
+    int16_t o2 = out[2] - (out[2] >> 2);
     
     // mix con filtro completo
     uint8_t filtMask = resFilt & 0x0F;
@@ -163,14 +160,14 @@ HOT int16_t SID::audioTick_Full() {
     
     if (filtMask & 0x01) filtered += o0; else unfiltered += o0;
     if (filtMask & 0x02) filtered += o1; else unfiltered += o1;
-    if (filtMask & 0x04) filtered += o2; else unfiltered += o2;
+    if (filtMask & 0x04) filtered += o2; else if (!(modeVol & 0x80)) unfiltered += o2;   // 3OFF
     
     int16_t filteredOut = applyMultiFilter_Full(filtered);
     int32_t finalMix = (int32_t)filteredOut + unfiltered;
     
     // volume
     uint8_t vol = modeVol & 0x0F;
-    finalMix = (finalMix * (int32_t)vol) >> 4;
+    finalMix = outputStage(finalMix, vol);
     
     // Soft limiter
     if (finalMix > 26000) {
@@ -196,25 +193,16 @@ HOT int16_t SID::audioTick_Full() {
 
 // VERSIONE 2: bilanciato (filtro 32-bit, sync ridotto)
 HOT int16_t SID::audioTick_Balanced() {
-    // Sync ogni 44 sample
-    static uint8_t sync_counter = 0;
-    if (++sync_counter >= syncInterval ) {
-        sync_counter = 0;
-        syncFromSharedRegs();
-    }
+    // Scritture ai registri (coda con il ciclo emulato, o percorso classico)
+    serviceRegisterWrites();
     
-    // rendering voci (invariato)
-    int16_t tri0 = (int16_t)triWave(v[0].phase) - 2048;
-    int16_t tri1 = (int16_t)triWave(v[1].phase) - 2048;
-    int16_t tri2 = (int16_t)triWave(v[2].phase) - 2048;
+    // rendering voci (oscillatori, sync, ring, noise, inviluppi)
+    int16_t out[3];
+    renderVoices(out);
     
-    int16_t o0 = renderVoice(0, tri2, false);
-    int16_t o1 = renderVoice(1, tri0, false);
-    int16_t o2 = renderVoice(2, tri1, false);
-    
-    o0 = o0 - (o0 >> 2);
-    o1 = o1 - (o1 >> 2);
-    o2 = o2 - (o2 >> 2);
+    int16_t o0 = out[0] - (out[0] >> 2);
+    int16_t o1 = out[1] - (out[1] >> 2);
+    int16_t o2 = out[2] - (out[2] >> 2);
     
     // filtro semplificato (32-bit)
     uint8_t filtMask = resFilt & 0x0F;
@@ -223,14 +211,14 @@ HOT int16_t SID::audioTick_Balanced() {
     
     if (filtMask & 0x01) filtered += o0; else unfiltered += o0;
     if (filtMask & 0x02) filtered += o1; else unfiltered += o1;
-    if (filtMask & 0x04) filtered += o2; else unfiltered += o2;
+    if (filtMask & 0x04) filtered += o2; else if (!(modeVol & 0x80)) unfiltered += o2;   // 3OFF
     
     int16_t filteredOut = applyMultiFilter_Balanced(filtered);
     int32_t finalMix = (int32_t)filteredOut + unfiltered;
     
     // Volume
     uint8_t vol = modeVol & 0x0F;
-    finalMix = (finalMix * (int32_t)vol) >> 4;
+    finalMix = outputStage(finalMix, vol);
     
     if (finalMix > 30000) finalMix = 30000;
     if (finalMix < -30000) finalMix = -30000;
@@ -245,37 +233,29 @@ HOT int16_t SID::audioTick_Balanced() {
 
 // VERSIONE 3: fast (minimo overhead)
 HOT int16_t SID::audioTick_Fast() {
-    // Sync ogni 44 sample
-    static uint8_t sync_counter = 0;
-    if (++sync_counter >= syncInterval ) {
-        sync_counter = 0;
-        syncFromSharedRegs();
-    }
+    // Scritture ai registri (coda con il ciclo emulato, o percorso classico)
+    serviceRegisterWrites();
     
-    // rendering voci
-    int16_t tri0 = (int16_t)triWave(v[0].phase) - 2048;
-    int16_t tri1 = (int16_t)triWave(v[1].phase) - 2048;
-    int16_t tri2 = (int16_t)triWave(v[2].phase) - 2048;
+    // rendering voci (oscillatori, sync, ring, noise, inviluppi)
+    int16_t out[3];
+    renderVoices(out);
     
-    int16_t o0 = renderVoice(0, tri2, false);
-    int16_t o1 = renderVoice(1, tri0, false);
-    int16_t o2 = renderVoice(2, tri1, false);
-    
-    o0 -= (o0 >> 2);
-    o1 -= (o1 >> 2);
-    o2 -= (o2 >> 2);
+    int16_t o0 = out[0] - (out[0] >> 2);
+    int16_t o1 = out[1] - (out[1] >> 2);
+    int16_t o2 = out[2] - (out[2] >> 2);
     
     // mix diretto (filtro semplificato)
+    uint8_t filtMask = resFilt & 0x0F;
+    if ((modeVol & 0x80) && !(filtMask & 0x04)) o2 = 0;   // 3OFF
     int32_t finalMix = (int32_t)o0 + o1 + o2;
     
-    uint8_t filtMask = resFilt & 0x0F;
     if (filtMask != 0) {
         finalMix = applyFilter_Fast(finalMix);
     }
     
     // Volume
     uint8_t vol = modeVol & 0x0F;
-    finalMix = (finalMix * vol) >> 4;
+    finalMix = outputStage(finalMix, vol);
     
     if (finalMix > 30000) finalMix = 30000;
     if (finalMix < -30000) finalMix = -30000;
@@ -424,119 +404,220 @@ HOT int16_t SID::applyFilter_Fast(int32_t sum) {
 }
 
 // ============================================
-// ADSR - 2 VERSIONI
+// ADSR (modello del chip, come reSID)
 // ============================================
+// Il contatore di rate a 15 bit conta cicli C64; quando raggiunge il periodo della fase
+// corrente l'inviluppo (8 bit) fa un passo. In decay/release i passi sono diradati dal
+// contatore esponenziale (1..30). Il contatore NON si azzera al cambio del gate: se il nuovo
+// periodo e' piu' corto del valore attuale, deve fare il giro di 0x8000 ("ADSR bug" del SID).
+// Tempi: attacco = 256 passi x periodo (A=0: 2.3 ms ... A=15: 8.1 s), decay/release ~3 volte.
 
-// VERSIONE NORMALE
-HOT void SID::updateADSR(int i) {
+HOT void SID::updateADSR(int i, uint32_t cycles) {
     Voice& vv = v[i];
-    uint8_t A = (vv.ad >> 4) & 0x0F;
-    uint8_t D = (vv.ad >> 0) & 0x0F;
-    uint8_t S = (vv.sr >> 4) & 0x0F;
-    uint8_t R = (vv.sr >> 0) & 0x0F;
-    
-    uint16_t sustainLevel = (uint16_t)S * 256;
-    
-    uint16_t rate_period = 1;
-    switch (vv.envState) {
-        case 0: rate_period = atkPeriod[A]; break;
-        case 1: rate_period = decRelPeriod[D]; break;
-        case 3: rate_period = decRelPeriod[R]; break;
-    }
-    
-    if (++vv.rate_counter < rate_period) return;
-    vv.rate_counter = 0;
-    
-    switch (vv.envState) {
-        case 0: // Attack
-            if (vv.env < 4095) {
-                vv.env += atkStep[A];
-                if (vv.env >= 4095) {
-                    vv.env = 4095;
-                    vv.envState = 1;
+    uint32_t rc = vv.rate_counter;
+
+    while (cycles) {
+        uint8_t rateIdx;
+        if (vv.envState == ENV_ATTACK) {
+            rateIdx = (vv.ad >> 4) & 0x0F;
+        } else if (vv.envState == ENV_DECAY_SUSTAIN) {
+            rateIdx = vv.ad & 0x0F;
+        } else {
+            rateIdx = vv.sr & 0x0F;
+        }
+        const uint32_t period = RATE_PERIODS[rateIdx];
+        const uint32_t toNext = (rc < period) ? (period - rc) : (0x8000u - rc + period);
+        if (cycles < toNext) {
+            rc = (rc + cycles) & 0x7FFF;
+            break;
+        }
+        cycles -= toNext;
+        rc = 0;
+
+        // Passo di rate: in attack sempre, in decay/release ogni expPeriod passi
+        if (vv.envState != ENV_ATTACK && ++vv.expCounter != vv.expPeriod) {
+            continue;
+        }
+        vv.expCounter = 0;
+        if (vv.holdZero) {
+            continue;
+        }
+
+        switch (vv.envState) {
+            case ENV_ATTACK:
+                vv.env = (vv.env + 1) & 0xFF;
+                if (vv.env == 0xFF) {
+                    vv.envState = ENV_DECAY_SUSTAIN;
                 }
-            }
-            break;
-        case 1: // Decay
-            if (vv.env > sustainLevel) {
-                uint16_t step = decRelStep[D];
-                vv.env = (vv.env > step) ? (vv.env - step) : sustainLevel;
-                if (vv.env <= sustainLevel) {
-                    vv.envState = 2;
+                break;
+            case ENV_DECAY_SUSTAIN:
+                if (vv.env != (uint16_t)(((vv.sr >> 4) & 0x0F) * 0x11)) {
+                    vv.env = (vv.env - 1) & 0xFF;
                 }
-            }
-            break;
-        case 2: // Sustain
-            vv.env = sustainLevel;
-            break;
-        case 3: // Release
-            if (vv.env > 0) {
-                uint16_t step = decRelStep[R];
-                vv.env = (vv.env > step) ? (vv.env - step) : 0;
-            }
-            break;
-    }
-}
+                break;
+            default:   // ENV_RELEASE
+                vv.env = (vv.env - 1) & 0xFF;
+                break;
+        }
 
-// VERSIONE FAST (early exit su sustain)
-HOT void SID::updateADSR_Fast(int i) {
-    Voice& vv = v[i];
-    
-    // early exit se in sustain stabile
-    if (vv.envState == 2) {
-        uint16_t sustainLevel = ((uint16_t)(vv.sr >> 4) & 0x0F) * 256;
-        vv.env = sustainLevel;
-        return;
-    }
-    
-    // Altrimenti chiamare versione normale
-    updateADSR(i);
-}
-
-// RENDERING VOICE (usa ADSR appropriato)
-HOT int16_t SID::renderVoice(int i, int16_t modTri, bool modMSBRise) {
-    Voice& vv = v[i];
-    
-    if ((vv.ctrl & 0xF0) == 0) return 0;
-    
-    uint8_t oldMSB = (vv.phase >> 23) & 1;
-    
-    if ((vv.ctrl & 0x02) && modMSBRise) {
-        vv.phase = 0;
-    }
-    
-    vv.phase += vv.inc;
-    uint8_t newMSB = (vv.phase >> 23) & 1;
-    bool triMSBRise = (!oldMSB && newMSB);
-    
-    uint16_t wave = 0;
-    bool useNoise = (vv.ctrl & 0x80) != 0;
-    
-    if (useNoise && triMSBRise) {
-        wave = noiseWave(vv);
-    } else {
-        wave = combinedWave(vv.phase, vv.pwReg, vv.ctrl);
-        
-        if ((vv.ctrl & 0x04) && (vv.ctrl & 0x10)) {
-            uint16_t modMask = (modTri < 0) ? 0x0000 : 0x0FFF;
-            wave ^= modMask;
+        // Periodo esponenziale secondo il livello raggiunto (soglie del chip)
+        switch (vv.env) {
+            case 0xFF: vv.expPeriod = 1;  break;
+            case 0x5D: vv.expPeriod = 2;  break;
+            case 0x36: vv.expPeriod = 4;  break;
+            case 0x1A: vv.expPeriod = 8;  break;
+            case 0x0E: vv.expPeriod = 16; break;
+            case 0x06: vv.expPeriod = 30; break;
+            case 0x00: vv.expPeriod = 1; vv.holdZero = true; break;
+            default: break;
         }
     }
-    
-    // usa ADSR appropriato per modalita
-    if (currentQuality == QUALITY_FULL) {
-        updateADSR(i);
-    } else {
-        updateADSR_Fast(i);
+
+    vv.rate_counter = (uint16_t)rc;
+}
+
+// ============================================
+// RENDERING DELLE TRE VOCI
+// ============================================
+// Sorgente di sync/ring: voce 0 <- voce 2, voce 1 <- voce 0, voce 2 <- voce 1.
+
+// Frazione di campione (Q16, 0..65535) trascorsa tra un fronte e la fine del campione,
+// dato l'avanzamento dell'accumulatore dopo il fronte (excess <= inc).
+inline uint32_t SID::blepFraction(const Voice& vv, uint32_t excess) const {
+    uint32_t d = ((excess >> vv.blepShift) * vv.blepRecip) >> 12;
+    return d > 65535u ? 65535u : d;
+}
+
+// Livello DAC di dente di sega o pulse (forma d'onda pura) alla posizione pos dell'accumulatore
+inline int32_t SID::blepLevel(const Voice& vv, uint32_t pos) const {
+    const uint16_t x = (pos >> 12) & 0x0FFF;
+    if ((vv.ctrl & 0xF0) == 0x20) {
+        return dacLut[x];
     }
-    
-    int16_t dacOut = waveToDac(wave);
-    int32_t amplitude = ((int32_t)dacOut * (int32_t)vv.env) >> 12;
-    
-    if (amplitude > 32767) amplitude = 32767;
-    if (amplitude < -32768) amplitude = -32768;
-    
-    return (int16_t)amplitude;
+    return dacLut[(x >= (vv.pwReg & 0x0FFF)) ? 0x0FFF : 0];
+}
+
+// Correzione PolyBLEP a 2 campioni per un salto J (unita' DAC) avvenuto d (Q16) prima
+// della fine del campione: prev = campione precedente, cur = campione corrente.
+static inline void addBlep(int32_t& prev, int32_t& cur, int32_t J, uint32_t dQ16) {
+    const int32_t d = (int32_t)(dQ16 >> 1);            // Q15
+    const int32_t e = 32768 - d;                       // 1 - d
+    const int32_t d2 = (d * d) >> 15;
+    const int32_t e2 = (e * e) >> 15;
+    prev += (J * d2) >> 16;                            // +J/2 * d^2
+    cur  -= (J * e2) >> 16;                            // -J/2 * (1-d)^2
+}
+
+HOT void SID::renderVoices(int16_t out[3]) {
+    // Cicli C64 trascorsi in questo campione (44 o 45 a 22050 Hz)
+    const uint32_t cycles = sampleCycles;     // calcolati in serviceRegisterWrites()
+
+    uint32_t oldPh[3];
+    uint32_t rawPh[3];
+
+    // 1) Oscillatori: accumulatore a 24 bit, clock del noise sul fronte di salita del bit 19
+    for (int i = 0; i < 3; i++) {
+        Voice& vv = v[i];
+        vv.msbRise = false;
+        oldPh[i] = vv.phase;
+        if (vv.ctrl & 0x08) {          // TEST: accumulatore fermo a 0
+            vv.phase = 0;
+            oldPh[i] = 0;
+            rawPh[i] = 0;
+            continue;
+        }
+        const uint32_t old = vv.phase;
+        const uint32_t raw = old + vv.inc;          // < 2^25, nessun overflow
+        rawPh[i] = raw;
+        vv.phase = raw & 0xFFFFFF;
+        vv.msbRise = !(old & 0x800000) && (vv.phase & 0x800000);
+
+        uint32_t clocks = ((raw + 0x80000u) >> 20) - ((old + 0x80000u) >> 20);
+        while (clocks--) {
+            const uint32_t bit = ((vv.lfsr >> 22) ^ (vv.lfsr >> 17)) & 1u;
+            vv.lfsr = ((vv.lfsr << 1) | bit) & 0x7FFFFF;
+        }
+    }
+
+    // 2) Hard sync: azzera l'accumulatore quando quello della sorgente supera il bit 23.
+    //    Posizione ricalcolata al punto esatto del campione in cui e' avvenuto il reset.
+    uint32_t synced[3];
+    uint32_t syncSince[3];          // avanzamento della sorgente dopo il fronte
+    bool doSync[3];
+    for (int i = 0; i < 3; i++) {
+        const Voice& src = v[SYNC_SRC[i]];
+        doSync[i] = (v[i].ctrl & 0x02) && src.msbRise && src.inc && !(v[i].ctrl & 0x08);
+        if (doSync[i]) {
+            syncSince[i] = src.phase - 0x800000u;
+            synced[i] = (uint32_t)(((uint64_t)v[i].inc * syncSince[i]) / src.inc) & 0xFFFFFF;
+        }
+    }
+    for (int i = 0; i < 3; i++) {
+        if (doSync[i]) {
+            v[i].phase = synced[i];
+        }
+    }
+
+    // 3) Forme d'onda, PolyBLEP, inviluppi, ampiezza
+    for (int i = 0; i < 3; i++) {
+        Voice& vv = v[i];
+        updateADSR(i, cycles);
+
+        const uint16_t wave = voiceWave(i);
+        if (i == 2) {
+            sidReadRegs[0x1B] = (uint8_t)(wave >> 4);      // OSC3
+            sidReadRegs[0x1C] = (uint8_t)vv.env;           // ENV3
+        }
+
+        const uint8_t sel = vv.ctrl & 0xF0;
+        int32_t cur = sel ? (int32_t)waveToDac(wave) : 0;
+        int32_t prev = vv.blepHeld;
+
+#if SID_POLYBLEP
+        // Solo dente di sega o pulse puri e oscillatore in moto
+        if ((sel == 0x20 || sel == 0x40) && !(vv.ctrl & 0x08) && vv.inc) {
+            const uint32_t oldP = oldPh[i];
+            const uint32_t raw = rawPh[i];
+            // Con il sync, i fronti valgono solo fino all'istante del reset
+            const uint32_t limit = doSync[i] ? raw - synced[i] : raw;
+            const bool isSaw = (sel == 0x20);
+            const uint32_t pw = vv.pwReg & 0x0FFF;
+
+            // Riavvolgimento a 2^24: dente 4095 -> 0, pulse alto -> basso (se 0 < PW)
+            if (oldP < 0x1000000u && limit >= 0x1000000u && (isSaw || pw)) {
+                addBlep(prev, cur, -dacSwing, blepFraction(vv, raw - 0x1000000u));
+            }
+            // Fronte di salita del pulse a PW (anche dopo il riavvolgimento)
+            if (!isSaw && pw) {
+                const uint32_t T = pw << 12;
+                if (oldP < T && limit >= T) {
+                    addBlep(prev, cur, dacSwing, blepFraction(vv, raw - T));
+                }
+                const uint32_t T2 = T + 0x1000000u;
+                if (oldP < T2 && limit >= T2) {
+                    addBlep(prev, cur, dacSwing, blepFraction(vv, raw - T2));
+                }
+            }
+            // Reset dell'hard sync: salto dal livello all'istante del reset al livello in 0
+            if (doSync[i]) {
+                const Voice& src = v[SYNC_SRC[i]];
+                const int32_t J = blepLevel(vv, 0) - blepLevel(vv, limit & 0xFFFFFF);
+                if (J) {
+                    addBlep(prev, cur, J, blepFraction(src, syncSince[i]));
+                }
+                // Dopo il reset il pulse puo' risalire a PW entro lo stesso campione
+                if (!isSaw && pw && synced[i] >= (pw << 12)) {
+                    addBlep(prev, cur, dacSwing, blepFraction(vv, synced[i] - (pw << 12)));
+                }
+            }
+        }
+#endif
+
+        vv.blepHeld = cur;     // un campione di ritardo: il campione precedente ora e' completo
+        if (prev > 32767) prev = 32767;
+        if (prev < -32768) prev = -32768;
+        out[i] = (int16_t)((prev * (int32_t)vv.env) >> 8);
+    }
 }
 
 // medoti comuni
@@ -544,6 +625,16 @@ HOT int16_t SID::renderVoice(int i, int16_t modTri, bool modMSBRise) {
 HOT void SID::recalcPhaseInc(int i) {
     uint64_t temp = (uint64_t)v[i].freqReg * PHASE_K;
     v[i].inc = (uint32_t)(temp >> 16);
+
+    // PolyBLEP: frazione = excess / inc senza divisioni per campione.
+    // inc ridotto a < 4096 con uno shift, reciproco Q28: (excess >> sh) * recip < 2^28.
+    uint8_t sh = 0;
+    while ((v[i].inc >> sh) >= 4096u) {
+        sh++;
+    }
+    const uint32_t reduced = v[i].inc >> sh;
+    v[i].blepShift = sh;
+    v[i].blepRecip = reduced ? ((1u << 28) / reduced) : 0;
 }
 
 void SID::updateFilterCoeff() {
@@ -556,136 +647,199 @@ void SID::updateFilterCoeff() {
     filter_w = (uint16_t)w;
 }
 
-HOT void SID::syncFromSharedRegs() {
-    uint32_t changed = sid_get_and_clear_changed();
-    if (!changed) return;
-    
-    for (int vi = 0; vi < 3; vi++) {
+// Applica subito una scrittura a un registro, come fa il chip.
+HOT void SID::writeReg(uint8_t reg, uint8_t value) {
+    if (reg < 21) {
+        const int vi = (reg >= 14) ? 2 : (reg >= 7) ? 1 : 0;
         Voice& vv = v[vi];
-        int base = vi * 7;
-        
-        bool voiceChanged = false;
-        for (int r = 0; r < 7; r++) {
-            if (changed & (1UL << (base + r))) {
-                voiceChanged = true;
+        switch (reg - vi * 7) {
+            case 0:
+                vv.freqReg = (vv.freqReg & 0xFF00) | value;
+                recalcPhaseInc(vi);
+                break;
+            case 1:
+                vv.freqReg = (vv.freqReg & 0x00FF) | ((uint16_t)value << 8);
+                recalcPhaseInc(vi);
+                break;
+            case 2:
+                vv.pwReg = (vv.pwReg & 0x0F00) | value;
+                break;
+            case 3:
+                vv.pwReg = (vv.pwReg & 0x00FF) | ((uint16_t)(value & 0x0F) << 8);
+                break;
+            case 4: {
+                const uint8_t oldCtrl = vv.ctrl;
+                vv.ctrl = value;
+                // Gate: cambia solo lo stato; il rate counter prosegue (comportamento del chip)
+                if (!(oldCtrl & 0x01) && (value & 0x01)) {
+                    vv.envState = ENV_ATTACK;
+                    vv.holdZero = false;
+                } else if ((oldCtrl & 0x01) && !(value & 0x01)) {
+                    vv.envState = ENV_RELEASE;
+                }
+                // TEST: accumulatore e noise azzerati finche' e' attivo; al rilascio il noise riparte
+                if (!(oldCtrl & 0x08) && (value & 0x08)) {
+                    vv.phase = 0;
+                    vv.lfsr = 0;
+                } else if ((oldCtrl & 0x08) && !(value & 0x08)) {
+                    vv.lfsr = 0x7FFFF8;
+                }
                 break;
             }
+            case 5:
+                vv.ad = value;
+                break;
+            default:
+                vv.sr = value;
+                break;
         }
-        
-        if (!voiceChanged) continue;
-        
-        uint16_t newFreq = sid_read_register_core1(base + 0) | 
-                          ((uint16_t)sid_read_register_core1(base + 1) << 8);
-        if (newFreq != vv.freqReg) {
-            vv.freqReg = newFreq;
-            recalcPhaseInc(vi);
-        }
-        
-        uint8_t oldGate = vv.ctrl & 0x01;
-        uint8_t newCtrl = sid_read_register_core1(base + 4);
-        if (newCtrl != vv.ctrl) {
-            vv.ctrl = newCtrl;
-        }
-        
-        uint8_t newGate = vv.ctrl & 0x01;
-        if (!oldGate && newGate) {
-            vv.envState = 0;
-            vv.rate_counter = 0;
-        } else if (oldGate && !newGate) {
-            vv.envState = 3;
-            vv.rate_counter = 0;
-        }
-        
-        vv.pwReg = sid_read_register_core1(base + 2) | 
-                   ((uint16_t)(sid_read_register_core1(base + 3) & 0x0F) << 8);
-        vv.ad = sid_read_register_core1(base + 5);
-        vv.sr = sid_read_register_core1(base + 6);
+        return;
     }
-    
-    if (changed & (0xFUL << 0x15)) {
-        uint8_t newFcLo = sid_read_register_core1(0x15) & 0x07;
-        uint8_t newFcHi = sid_read_register_core1(0x16);
-        if (newFcLo != fcLo || newFcHi != fcHi) {
-            fcLo = newFcLo;
-            fcHi = newFcHi;
-            updateFilterCoeff();
-        }
-        
-        resFilt = sid_read_register_core1(0x17);
-        modeVol = sid_read_register_core1(0x18);
+
+    switch (reg) {
+        case 0x15:
+            if ((value & 0x07) != fcLo) {
+                fcLo = value & 0x07;
+                updateFilterCoeff();
+            }
+            break;
+        case 0x16:
+            if (value != fcHi) {
+                fcHi = value;
+                updateFilterCoeff();
+            }
+            break;
+        case 0x17:
+            resFilt = value;
+            break;
+        case 0x18:
+            modeVol = value;
+            break;
+        default:
+            break;      // 0x19..0x1F: registri di sola lettura o inesistenti
     }
 }
 
-inline uint16_t SID::triWave(uint32_t ph) const {
-    uint16_t x = (ph >> 12) & 0x0FFF;
-    return (ph & 0x800000) ? ((~x) & 0x0FFF) : x;
+// Percorso classico: applica l'ultimo valore dei registri cambiati (SID player, boot, coda piena)
+HOT void SID::syncFromSharedRegs() {
+    uint32_t changed = sid_get_and_clear_changed();
+    while (changed) {
+        const uint8_t reg = (uint8_t)__builtin_ctz(changed);
+        changed &= changed - 1;
+        writeReg(reg, sid_read_register_core1(reg));
+    }
+}
+
+// Prima di ogni campione: calcola i cicli del campione e applica le scritture che gli spettano.
+HOT void SID::serviceRegisterWrites() {
+    cycleAccQ16 += cyclesPerSampleQ16;
+    sampleCycles = cycleAccQ16 >> 16;
+    cycleAccQ16 &= 0xFFFF;
+
+    if (!g_sidQueueOn) {
+        if (++syncCounter >= syncInterval) {
+            syncCounter = 0;
+            syncFromSharedRegs();
+        }
+        return;
+    }
+
+    // Scritture con ciclo <= fine di questo campione, in ordine (anche piu' d'una per registro)
+    const uint32_t end = sidClock + sampleCycles;
+    uint16_t tail = sidQueueTail;
+    const uint16_t head = sidQueueHead;
+    __compiler_memory_barrier();
+    while (tail != head) {
+        const SidWrite& w = sidQueue[tail];
+        const int32_t ahead = (int32_t)(w.cycle - end);
+        if (ahead > 0) {
+            if (ahead <= SID_QUEUE_MAX_LEAD) {
+                break;                      // tocca a un campione successivo
+            }
+            sidClock = w.cycle;             // orologio non allineato (avvio, stallo): riallinea
+        }
+        writeReg(w.reg, w.value);
+        tail = (uint16_t)((tail + 1) & (SID_QUEUE_SIZE - 1));
+    }
+    __compiler_memory_barrier();
+    sidQueueTail = tail;
+
+    // Scritture finite sul percorso classico perche' la coda era piena
+    if (sidRegChanged) {
+        syncFromSharedRegs();
+    }
+
+    if (!timelineFrozen) {
+        sidClock += sampleCycles;
+    }
+}
+
+// Offset DC del mixer moltiplicato dal volume (digi), poi passa-alto ~16 Hz come l'uscita del C64.
+HOT int32_t SID::outputStage(int32_t mix, uint8_t vol) {
+    const int32_t x = ((mix + SID_DIGI_DC) * (int32_t)vol) >> 4;
+    int32_t y = x - dcX1 + ((dcY1 * dcR) >> 15);
+    dcX1 = x;
+    if (y > 60000) y = 60000;
+    if (y < -60000) y = -60000;
+    dcY1 = y;
+    return y;
+}
+
+// Triangolo: bit 11..22 dell'accumulatore, ripiegati dal bit 23 (0..4095).
+// Ring modulation: il bit 23 usato per ripiegare e' XOR con quello della voce sorgente.
+inline uint16_t SID::triWave(int i) const {
+    const uint32_t ph = v[i].phase;
+    uint32_t msb = ph & 0x800000;
+    if (v[i].ctrl & 0x04) {
+        msb ^= v[SYNC_SRC[i]].phase & 0x800000;
+    }
+    return (uint16_t)(((msb ? ~ph : ph) >> 11) & 0x0FFF);
 }
 
 inline uint16_t SID::sawWave(uint32_t ph) const {
     return (ph >> 12) & 0x0FFF;
 }
 
-inline uint16_t SID::pulseWave(uint32_t ph, uint16_t pw) const {
-    uint16_t x = (ph >> 12) & 0x0FFF;
-    return (x < (pw & 0x0FFF)) ? 4095 : 0;
+// Pulse: alto quando i 12 bit alti dell'accumulatore sono >= PW (con TEST sempre alto)
+inline uint16_t SID::pulseWave(uint32_t ph, uint16_t pw, uint8_t ctrl) const {
+    if (ctrl & 0x08) {
+        return 0x0FFF;
+    }
+    return (((ph >> 12) & 0x0FFF) >= (pw & 0x0FFF)) ? 0x0FFF : 0;
 }
 
-HOT uint16_t SID::noiseWave(Voice& vv) const {
-    uint32_t b22 = (vv.lfsr >> 22) & 1;
-    uint32_t b17 = (vv.lfsr >> 17) & 1;
-    uint32_t fb = b22 ^ b17;
-    vv.lfsr = ((vv.lfsr << 1) | fb) & 0x7FFFFF;
-    
-    uint16_t out = 0;
-    uint32_t bits = vv.lfsr;
-    out |= ((bits >> 22) & 1) << 11;
-    out |= ((bits >> 20) & 1) << 10;
-    out |= ((bits >> 16) & 1) << 9;
-    out |= ((bits >> 13) & 1) << 8;
-    out |= ((bits >> 11) & 1) << 7;
-    out |= ((bits >> 7) & 1) << 6;
-    out |= ((bits >> 4) & 1) << 5;
-    out |= ((bits >> 2) & 1) << 4;
-    out |= ((bits >> 1) & 1) << 3;
-    out |= ((bits >> 0) & 1) << 2;
-    
-    return out & 0x0FFF;
+// Noise: 8 bit del registro a 23 bit sui bit 11..4 dell'uscita (mantenuti tra un clock e l'altro)
+inline uint16_t SID::noiseWave(const Voice& vv) const {
+    const uint32_t r = vv.lfsr;
+    return (uint16_t)(((r & 0x400000) >> 11) |
+                      ((r & 0x100000) >> 10) |
+                      ((r & 0x010000) >> 7)  |
+                      ((r & 0x002000) >> 5)  |
+                      ((r & 0x000800) >> 4)  |
+                      ((r & 0x000080) >> 1)  |
+                      ((r & 0x000010) << 1)  |
+                      ((r & 0x000004) << 2));
 }
 
-HOT uint16_t SID::combinedWave(uint32_t ph, uint16_t pw, uint8_t ctrl) const {
-    bool useTri = (ctrl & 0x10) != 0;
-    bool useSaw = (ctrl & 0x20) != 0;
-    bool usePul = (ctrl & 0x40) != 0;
-    bool useNoi = (ctrl & 0x80) != 0;
-    
-    uint8_t waveCount = useTri + useSaw + usePul + useNoi;
-    if (waveCount == 0) return 0;
-    if (waveCount == 1) {
-        if (useTri) return triWave(ph);
-        if (useSaw) return sawWave(ph);
-        if (usePul) return pulseWave(ph, pw);
-        return 0;
+// Forma d'onda selezionata. Le combinate sono approssimate con AND (le tabelle reali del
+// chip sono un passo successivo); il noise combinato con altre forme da' AND come nel chip.
+HOT uint16_t SID::voiceWave(int i) const {
+    const Voice& vv = v[i];
+    const uint8_t sel = vv.ctrl & 0xF0;
+    switch (sel) {
+        case 0x00: return 0;
+        case 0x10: return triWave(i);
+        case 0x20: return sawWave(vv.phase);
+        case 0x40: return pulseWave(vv.phase, vv.pwReg, vv.ctrl);
+        case 0x80: return noiseWave(vv);
+        default: break;
     }
-    
-    uint16_t result = 0;
-    
-    if (useTri && useSaw) {
-        result = triWave(ph) & sawWave(ph);
-    } else if (useTri && usePul) {
-        result = triWave(ph) & pulseWave(ph, pw);
-    } else if (useSaw && usePul) {
-        uint16_t saw = sawWave(ph);
-        uint16_t pul = pulseWave(ph, pw);
-        result = saw | (pul & 0xF00);
-    } else {
-        uint16_t sum = 0;
-        if (useTri) sum += triWave(ph);
-        if (useSaw) sum += sawWave(ph);
-        if (usePul) sum += pulseWave(ph, pw);
-        result = (waveCount == 2) ? (sum >> 1) : (waveCount == 3) ? (uint16_t)(((uint32_t)sum * 21846u) >> 16) : (sum >> 2);
-    }
-    
-    return result & 0x0FFF;
+    uint16_t w = 0x0FFF;
+    if (sel & 0x10) w &= triWave(i);
+    if (sel & 0x20) w &= sawWave(vv.phase);
+    if (sel & 0x40) w &= pulseWave(vv.phase, vv.pwReg, vv.ctrl);
+    if (sel & 0x80) w &= noiseWave(vv);
+    return w;
 }
 
 inline int16_t SID::waveToDac(uint16_t wave) const {

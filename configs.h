@@ -43,7 +43,12 @@ const int NR_SECTIONS = SCREEN_HEIGHT / SECTION_HEIGHT;
 #define PS2_CLOCK_PIN 15
 #define PS2_DATA_PIN 14
 #define SKIP_DEBOUNCE_MS 300
+// Layout della tastiera fisica (PS/2 o BLE): decide cosa danno i tasti di punteggiatura.
+//   PS2_LAYOUT_IT = tastiera italiana (à -> :, ù -> =, ò -> ;, è -> @, ...)
+//   PS2_LAYOUT_US = tastiera inglese US/UK (' -> :, = -> =, ; -> ;, [ -> @, ...)
+#ifndef KB_LAYOUT
 #define KB_LAYOUT PS2_LAYOUT_IT
+#endif
 
 // SID Audio (PWM + filtro RC verso PAM8403)
 #define SID_INTERNAL_RATE 44100   // Sample rate interno

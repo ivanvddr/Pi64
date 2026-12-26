@@ -25,13 +25,55 @@ extern volatile uint8_t  sidRegs[0x20];
 extern volatile uint32_t sidRegChanged;
 extern volatile uint8_t  sidReadRegs[0x20];
 
+// ============================================================================
+// Coda delle scritture con il ciclo C64 in cui avvengono (core0 -> core1)
+// ============================================================================
+// Ogni scrittura viene messa in fila con il suo ciclo emulato; il SID la applica al campione
+// corrispondente, senza perdere le scritture intermedie (gate ribattuti, digi via $D418).
+// Attiva solo durante l'emulazione (emuLoop); SID player e boot usano il percorso classico.
+#define SID_QUEUE_SIZE 512                  // potenza di 2: 4 KB, ~60 ms di digi a 8 kHz
+
+struct SidWrite {
+    uint32_t cycle;
+    uint8_t  reg;
+    uint8_t  value;
+};
+
+extern SidWrite          sidQueue[SID_QUEUE_SIZE];
+extern volatile uint16_t sidQueueHead;      // scrive core0
+extern volatile uint16_t sidQueueTail;      // scrive core1
+extern volatile bool     g_sidQueueOn;
+extern volatile uint32_t g_sidQueueOverflows;
+
+// Ciclo emulato corrente (core0): base della chiamata a execCPU + cicli gia' eseguiti in essa
+extern volatile uint32_t g_cpuExecBase;     // impostata da emuLoop prima di ogni execCPU
+extern int32_t           g_cpuExecTick;     // budget della chiamata corrente (execCPU)
+extern int32_t           clockgoal6502;     // cicli che mancano alla fine della chiamata (cpu.cpp)
+
+inline uint32_t sid_current_cycle() {
+    return g_cpuExecBase + (uint32_t)(g_cpuExecTick - clockgoal6502);
+}
 
 // scrittura veloce (Core0) - Lock minimo
 inline void sid_write_register(uint8_t reg, uint8_t value) {
     if (reg >= 0x20) return;
     
-    // scrivo senza lock (singola scrittura atomica su RP2040)
+    // scrivo senza lock (singola scrittura atomica su RP2040): serve anche alle letture
     sidRegs[reg] = value;
+    
+    if (g_sidQueueOn) {
+        const uint16_t head = sidQueueHead;
+        const uint16_t next = (uint16_t)((head + 1) & (SID_QUEUE_SIZE - 1));
+        if (next != sidQueueTail) {
+            sidQueue[head].cycle = sid_current_cycle();
+            sidQueue[head].reg = reg;
+            sidQueue[head].value = value;
+            __compiler_memory_barrier();
+            sidQueueHead = next;
+            return;
+        }
+        g_sidQueueOverflows++;              // coda piena: ripiego sul percorso classico
+    }
     
     // aggiorno flag con operazione atomica
     __atomic_or_fetch(&sidRegChanged, (1UL << reg), __ATOMIC_RELAXED);

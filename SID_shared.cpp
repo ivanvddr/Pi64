@@ -21,3 +21,13 @@
 volatile uint8_t  sidRegs[0x20]      = {0};
 volatile uint32_t sidRegChanged      = 0;
 volatile uint8_t  sidReadRegs[0x20]  = {0};
+
+// Coda delle scritture (vedi SID_shared.h)
+SidWrite          sidQueue[SID_QUEUE_SIZE];
+volatile uint16_t sidQueueHead = 0;
+volatile uint16_t sidQueueTail = 0;
+volatile bool     g_sidQueueOn = false;
+volatile uint32_t g_sidQueueOverflows = 0;
+
+volatile uint32_t g_cpuExecBase = 0;
+int32_t           g_cpuExecTick = 0;

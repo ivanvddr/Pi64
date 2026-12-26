@@ -22,6 +22,7 @@
 #include "CIA1.h"
 #include "CIA2.h"
 #include "SID.h"
+#include "SID_shared.h"
 #include "AudioOut.h"
 #include "FramePacer.h"
 #include "VideoCore.h"
@@ -61,6 +62,12 @@ void emuPrepare() {
 
 // Primo passo di emuLoop(), dopo il caricamento del gioco. Da qui SOLO core1 tocca il TFT.
 static void emuStart() {
+  // Coda delle scritture SID: da qui ogni scrittura porta con se' il suo ciclo emulato
+  sidQueueHead = 0;
+  sidQueueTail = 0;
+  g_cpuExecBase = g_emuCycles;
+  __compiler_memory_barrier();
+  g_sidQueueOn = true;
 #if !SID_ON_CORE1
   audioOut.begin();                                 // IRQ DMA I2S su core0
 #endif
@@ -92,12 +99,30 @@ void emuLoop() {
     // 2) una slice = 8 raster line (~504 cicli, ~0.5 ms di tempo C64)
     uint32_t cycles = 0;
     for (int i = 0; i < LINES_PER_CALLBACK; i++) {
-      cycles += cpu.execCPU(CYCLES_PER_LINE);
+      // La CPU si ferma al prossimo underflow di un timer CIA che genera un interrupt
+      // (NMI della CIA2 o IRQ della CIA1, timer A o B): entrambe le CIA vengono aggiornate
+      // dopo ogni pezzo e l'interrupt parte al ciclo giusto.
+      int lineLeft = CYCLES_PER_LINE;
+      while (lineLeft > 0) {
+        int chunk = lineLeft;
+        const uint32_t toNmi = cia2.cyclesToNmi();
+        if (toNmi < (uint32_t)chunk) {
+          chunk = (int)toNmi;
+        }
+        const uint32_t toIrq = cia1.cyclesToIrq();
+        if (toIrq < (uint32_t)chunk) {
+          chunk = (int)toIrq;
+        }
+        g_cpuExecBase = g_emuCycles + cycles;        // ciclo emulato all'inizio di questa chiamata
+        const int done = cpu.execCPU(chunk);
+        cia2.update(done);
+        cia1.update(done);
+        cycles += done;
+        lineLeft -= done;
+      }
       vic2.doRasterLine();                           // puo' chiamare onVicFrameEnd()
       if (++lineInFrame >= RASTER_LINES) lineInFrame = 0;
     }
-    cia1.update(cycles);
-    cia2.update(cycles);
 
     // 3) pubblica il tempo emulato: l'audio produce campioni in proporzione
     g_emuCycles += cycles;
@@ -129,6 +154,8 @@ void emuLoop() {
           tot ? (unsigned)(100ULL * busyUs / tot) : 0, slices ? busyUs / slices : 0, maxSlice,
           g_audioFill, pacer.skipLevel(), g_presentUs, droppedFrames,
           audioOut.stats.guardTrips, audioOut.stats.fillerSamples);
+        Serial.printf("[sid] coda=%u overflow=%u\n",
+          (unsigned)((sidQueueHead - sidQueueTail) & (SID_QUEUE_SIZE - 1)), (unsigned)g_sidQueueOverflows);
         Serial.printf("[kbd] edge=%u byte=%u err=%u glitch=%u ovf=%u coda=%u persi=%u\n",
           (unsigned)PS2Keyboard::isrCallCount, (unsigned)PS2Keyboard::scancodeCount,
           (unsigned)PS2Keyboard::frameErrors(), (unsigned)PS2Keyboard::glitches(),
