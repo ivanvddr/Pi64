@@ -45,6 +45,7 @@
 #include "VideoCore.h"
 #include "EmuCore.h"
 #include "DiskService.h"
+#include "Cartridge.h"
 #include "AudioVolume.h"
 #include <Arduino.h>
 #include "hardware/vreg.h"    // Per vreg_set_voltage
@@ -223,7 +224,8 @@ void C64setup(bool initAll = true) {
       Serial.printf("Free heap: %d bytes\n", rp2040.getFreeHeap());
 
       //ciclo per caricamento kernal e basic
-      for (int i = 0; i < 2000000; i++) {
+      // Con una cartuccia no: partirebbe il gioco senza VIC e CIA. Il KERNAL la avvia dentro emuLoop().
+      for (int i = 0; i < 2000000 && !g_cart.active(); i++) {
         cpu.execCPU();
         if (cpu.getpc() == 0xE5A0 && !vic2.rendering_started) {
           vic2.rendering_started = true;
@@ -388,7 +390,7 @@ void handleGameBrowser() {
         gameBrowser = new C64GameBrowser(&tft, &loader, SD_CS);
         gameBrowser->setLogo(logoPi64_small, 61, 30);
         gameBrowser->setPath("/games");
-        gameBrowser->setFileExt(".prg");
+        gameBrowser->setFileExt(".prg", ".crt");
         
         if (!gameBrowser->begin(loader.getCurrentFilesystem())) {
             Serial.println("Browser init failed!");
@@ -437,6 +439,25 @@ void handleGameBrowser() {
         cleanupTFT();
         delay(100);
         
+        // Una cartuccia va inserita PRIMA del reset del C64 (e la flash si scrive con core1 fermo)
+        const bool isCrt = loader.isCRTSelezionato();
+        if (isCrt) {
+            tft.setTextColor(TFT_WHITE, TFT_BLACK);
+            tft.setTextSize(2);
+            tft.setTextDatum(MC_DATUM);
+            tft.drawString("LOADING CRT...", 160, 120);
+
+            const char* err = loader.caricaCRTSelezionato();
+            if (err) {
+                Serial.printf("CRT error: %s\n", err);
+                tft.fillScreen(TFT_BLUE);
+                tft.setTextColor(TFT_RED);
+                tft.drawString(err, 160, 120);
+                delay(3000);
+                rp2040.restart();
+            }
+        }
+
         // ========================================
         // STEP 4: Setup C64
         // ========================================
@@ -457,7 +478,7 @@ void handleGameBrowser() {
         // ========================================
         // STEP 5: Carica gioco con Loader!
         // ========================================
-        if (!loader.caricaGiocoSelezionato()) {
+        if (!isCrt && !loader.caricaGiocoSelezionato()) {
             Serial.println("Loading error!");
             tft.fillScreen(TFT_BLUE);
             tft.setTextColor(TFT_RED);
@@ -479,8 +500,10 @@ void handleGameBrowser() {
         // ========================================
         // STEP 6: Esegui gioco
         // ========================================
-        loader.inizializzaPerPRG();
-        loader.eseguiRUN();
+        if (!isCrt) {
+            loader.inizializzaPerPRG();
+            loader.eseguiRUN();
+        }
         
         Serial.println("Game started!");
         

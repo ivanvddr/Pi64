@@ -78,6 +78,9 @@ static void emuStart() {
 void emuLoop() {
   emuStart();
   int lineInFrame = 0;
+  // Cicli eseguiti oltre il budget di una riga (<= 0): si scalano dalla successiva. Senza, un frame
+  // durava circa 20070 cicli invece di 19656 e gli split pilotati dai timer CIA andavano alla deriva.
+  int lineCarry = 0;
   uint32_t frames = 0;
 #if PROFILE_STATS
   uint32_t waitUs = 0, busyUs = 0, maxSlice = 0, slices = 0, lastSynth = 0;
@@ -102,7 +105,7 @@ void emuLoop() {
       // La CPU si ferma al prossimo underflow di un timer CIA che genera un interrupt
       // (NMI della CIA2 o IRQ della CIA1, timer A o B): entrambe le CIA vengono aggiornate
       // dopo ogni pezzo e l'interrupt parte al ciclo giusto.
-      int lineLeft = CYCLES_PER_LINE;
+      int lineLeft = CYCLES_PER_LINE + lineCarry;
       while (lineLeft > 0) {
         int chunk = lineLeft;
         const uint32_t toNmi = cia2.cyclesToNmi();
@@ -120,6 +123,7 @@ void emuLoop() {
         cycles += done;
         lineLeft -= done;
       }
+      lineCarry = lineLeft;
       vic2.doRasterLine();                           // puo' chiamare onVicFrameEnd()
       if (++lineInFrame >= RASTER_LINES) lineInFrame = 0;
     }

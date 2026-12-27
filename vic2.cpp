@@ -109,7 +109,7 @@ void vic2::reset() {
     registers[0x11] = 0x9B;
     registers[0x16] = 0x08;
     registers[0x18] = 0x14;
-    registers[0x19] = 0x0F;
+    registers[0x19] = 0x00;
     
     rasterLine = 0;
     rasterIRQTriggered = false;

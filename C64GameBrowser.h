@@ -26,6 +26,7 @@
 #define GAME_DIR "/Pi64"
 #define JOY_DEBOUNCE_MS 200
 #define MAX_SORTED_GAMES 200  // Limite array ordinato
+#define GAME_NAME_LEN 64      // i nomi dei .crt sono spesso lunghi
 
 class C64GameBrowser {
 public:
@@ -41,7 +42,7 @@ public:
     bool update(uint8_t joyState);
     String getPrgSelected();
     void setPath(const char* cpath);
-    void setFileExt(const char* fext);
+    void setFileExt(const char* fext, const char* fext2 = "");
     
 private:
     TFT_eSPI* tft;
@@ -50,6 +51,7 @@ private:
     FSType currentFS;
     char browserPath[20] = {0};
     char browserExt[8] = {0};    // ".prg" + terminatore = 5 byte (prima 4: sforava di un byte)
+    char browserExt2[8] = {0};   // seconda estensione accettata (".crt"), vuota = nessuna
     
     const unsigned short* logo;
     int logoWidth;
@@ -59,7 +61,7 @@ private:
     // array ordinato alfabeticamente
     int totalGames;
     int currentIndex;
-    char currentFile[32];
+    char currentFile[GAME_NAME_LEN];
     uint32_t lastJoyTime;
     bool needsRedraw;
     char** sortedFileNames;  // array di nomi ordinati

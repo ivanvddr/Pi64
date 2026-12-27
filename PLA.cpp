@@ -22,6 +22,7 @@
 #include "basic.h"
 #include "kernal.h"
 #include "char_rom.h"
+#include "Cartridge.h"
 #include <Arduino.h>
 
 // Memory configuration table based on CHAREN(2)/HIRAM(1)/LORAM(0) bits
@@ -112,16 +113,28 @@ inline uint8_t PLA::getConfigIndex() {
 }
 
 void PLA::updateMemoryMap() {
-    uint8_t newConfig = getConfigIndex();
-    
-    if (newConfig != currentConfig) {
-        currentConfig = newConfig;
-        memConfig.configIndex = currentConfig;
-        
-        // copia la configurazione dalla tabella
-        memcpy(memConfig.regions, configTable[currentConfig], sizeof(memConfig.regions));
-        
-        // Serial.printf("PLA: Memory configuration changed to %d (CHAREN=%d, HIRAM=%d, LORAM=%d)\n", currentConfig, (currentConfig>>2)&1, (currentConfig>>1)&1, currentConfig&1);
+    currentConfig = getConfigIndex();
+    memConfig.configIndex = currentConfig;
+
+    // copia la configurazione dalla tabella
+    memcpy(memConfig.regions, configTable[currentConfig], sizeof(memConfig.regions));
+
+    if (!g_cart.active()) return;
+    const bool exrom = g_cart.exromLow(), game = g_cart.gameLow();
+    const bool loram = currentConfig & 1, hiram = currentConfig & 2, charen = currentConfig & 4;
+
+    if (game && !exrom) {                  // Ultimax: non dipende da $01
+        memConfig.regions[0x8] = memConfig.regions[0x9] = MEM_ROML;
+        memConfig.regions[0xA] = memConfig.regions[0xB] = MEM_RAM;
+        memConfig.regions[0xC] = MEM_RAM;
+        memConfig.regions[0xD] = MEM_VIC;
+        memConfig.regions[0xE] = memConfig.regions[0xF] = MEM_ROMH;
+    } else if (exrom) {                    // 8K o 16K
+        if (loram && hiram) memConfig.regions[0x8] = memConfig.regions[0x9] = MEM_ROML;
+        if (game) {
+            if (hiram) memConfig.regions[0xA] = memConfig.regions[0xB] = MEM_ROMH;
+            else if (loram && !charen) memConfig.regions[0xD] = MEM_RAM;   // in 16K niente char ROM qui
+        }
     }
 }
 
@@ -149,7 +162,7 @@ uint8_t PLA::read(uint16_t addr) {
     // ========================================================================
     // FAST PATH 2: RAM bassa (comune per variabili e dati)
     // ========================================================================
-    if (addr < 0xA000) {
+    if (addr < 0x8000) {
         return _cpu->memory[addr];
     }
     
@@ -169,6 +182,12 @@ uint8_t PLA::read(uint16_t addr) {
             
         case MEM_BASIC:
             return basic[addr - 0xA000];
+
+        case MEM_ROML:
+            return g_cart.readL(addr);
+
+        case MEM_ROMH:
+            return g_cart.readH(addr);
             
         case MEM_VIC:
             // CHAREN=1: I/O visibile - gestione ottimizzata
@@ -247,6 +266,8 @@ void PLA::write(uint16_t addr, uint8_t value) {
             
         case MEM_BASIC:
         case MEM_KERNAL:
+        case MEM_ROML:
+        case MEM_ROMH:
             // Scritture in ROM vanno nella RAM sottostante
             _cpu->memory[addr] = value;
             break;
@@ -349,7 +370,7 @@ void PLA::debugMemoryMap() {
     
     const char* regionNames[] = {
         "RAM", "BASIC", "KERNAL", "CHAR_ROM", "VIC", "SID", 
-        "COLOR_RAM", "CIA1", "CIA2", "IO_UNMAPPED"
+        "COLOR_RAM", "CIA1", "CIA2", "IO_UNMAPPED", "ROML", "ROMH"
     };
     
     for (int i = 0; i < 16; i++) {
@@ -358,7 +379,7 @@ void PLA::debugMemoryMap() {
         MemoryRegion region = memConfig.regions[i];
         
         Serial.printf("$%04X-$%04X: %s\n", startAddr, endAddr, 
-                      region < 10 ? regionNames[region] : "UNKNOWN");
+                      region < 12 ? regionNames[region] : "UNKNOWN");
     }
     Serial.println("============================");
 }

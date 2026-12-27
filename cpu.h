@@ -21,6 +21,7 @@
 #include "hot.h"
 #include "SID_shared.h"
 #include "PLA.h"
+#include "Cartridge.h"
 #include "vic2.h"
 #include "cia1.h"
 #include "cia2.h"
@@ -116,6 +117,8 @@ private:
   // Trap host per il drive D64: opcode $02 (JAM, altrimenti NOP) restituito dal fetch solo agli
   // indirizzi KERNAL delle routine seriali. Sul percorso RAM (>95% dei fetch) non costa nulla.
   bool diskTrapsEnabled = false;
+  // Sotto questo indirizzo si legge direttamente la RAM. Con una cartuccia scende a $8000 (ROML).
+  uint16_t ramLimit = 0xA000;
   void op_hosttrap();
   static inline bool isDiskTrapAddr(uint16_t a) {
     switch (a) {
@@ -431,12 +434,12 @@ private:
   
   // v3: fast path (RAM < $A000, >95% degli accessi) sempre inline; il resto in una funzione in RAM
   inline __attribute__((always_inline)) uint8_t mem_read_fast(uint16_t addr) {
-    if (__builtin_expect(addr < 0xA000, 1)) return memory[addr];
+    if (__builtin_expect(addr < ramLimit, 1)) return memory[addr];
     return mem_read_slow(addr);
   }
   // Fetch dell'opcode: come mem_read_fast, ma sopra $A000 passa per fetch_slow (trap KERNAL)
   inline __attribute__((always_inline)) uint8_t mem_fetch(uint16_t addr) {
-    if (__builtin_expect(addr < 0xA000, 1)) return memory[addr];
+    if (__builtin_expect(addr < ramLimit, 1)) return memory[addr];
     return fetch_slow(addr);
   }
   HOT_INL(cpu_fetch_slow) __attribute__((noinline)) uint8_t fetch_slow(uint16_t addr) {
@@ -464,8 +467,8 @@ private:
         return memory[addr];
     }
     
-    // FAST PATH 2: RAM bassa (0x0200-0xA000)
-    if (addr < 0xA000) {
+    // FAST PATH 2: RAM bassa (fino a $A000, o $8000 con cartuccia)
+    if (addr < ramLimit) {
         return memory[addr];
     }
     
@@ -484,11 +487,20 @@ private:
         case MEM_BASIC:
             return basic[addr - 0xA000];
             
+        case MEM_ROML:
+            return g_cart.readL(addr);
+            
+        case MEM_ROMH:
+            return g_cart.readH(addr);
+            
         case MEM_VIC:
             if (addr < 0xD400) {
                 return _vic2 ? _vic2->readRegister(addr & 0x3F) : 0xFF;
             }
-            if (addr >= 0xD800 && addr < 0xDC00) {
+            if (addr < 0xD800) {
+                return sid_read_register(addr & 0x1F);
+            }
+            if (addr < 0xDC00) {
                 return colorram[addr - 0xD800] & 0x0F;
             }
             if (addr < 0xDD00) {
@@ -497,7 +509,7 @@ private:
             if (addr < 0xDE00) {
                 return _cia2 ? _cia2->read(addr & 0x0F) : 0xFF;
             }
-            return sid_read_register(addr & 0x1F);
+            return g_cart.ioRead(addr);
             
         case MEM_CHAR_ROM:
             return charROM[addr - 0xD000];
@@ -540,6 +552,8 @@ private:
             
         case MEM_BASIC:
         case MEM_KERNAL:
+        case MEM_ROML:          // le scritture finiscono nella RAM sotto la ROM
+        case MEM_ROMH:
             memory[addr] = value;
             break;
             
@@ -570,6 +584,7 @@ private:
                     if (_cia2) _cia2->write(addr & 0x0F, value);
                     return;
                 }
+                if (g_cart.ioWrite(addr, value)) _pla->refresh();
                 return;
             }
             

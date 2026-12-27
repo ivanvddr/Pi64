@@ -36,7 +36,9 @@ enum MemoryRegion {
     MEM_COLOR_RAM,
     MEM_CIA1,
     MEM_CIA2,
-    MEM_IO_UNMAPPED
+    MEM_IO_UNMAPPED,
+    MEM_ROML,        // cartuccia, $8000-$9FFF
+    MEM_ROMH         // cartuccia, $A000-$BFFF oppure $E000-$FFFF (Ultimax)
 };
 
 // Memory configuration basata sul 6510
@@ -81,6 +83,8 @@ public:
     
     // Port $01 change notification
     void onPortChanged();
+    // Da chiamare quando la cartuccia cambia le linee EXROM/GAME
+    void refresh() { updateMemoryMap(); }
     
     // Debug
     void debugMemoryMap();

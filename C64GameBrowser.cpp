@@ -144,10 +144,10 @@ bool C64GameBrowser::buildSortedFileList() {
     // popola array
     while ((entry = dir.openNextFile()) && count < totalGames) {
         if (!entry.isDirectory() && isPRG(entry.name())) {
-            sortedFileNames[count] = (char*)malloc(32);
+            sortedFileNames[count] = (char*)malloc(GAME_NAME_LEN);
             if (sortedFileNames[count]) {
-                strncpy(sortedFileNames[count], entry.name(), 31);
-                sortedFileNames[count][31] = '\0';
+                strncpy(sortedFileNames[count], entry.name(), GAME_NAME_LEN - 1);
+                sortedFileNames[count][GAME_NAME_LEN - 1] = '\0';
                 count++;
             }
         }
@@ -213,8 +213,8 @@ bool C64GameBrowser::getFileAtIndex(int targetIndex, char* outName) {
         return false;
     }
     
-    strncpy(outName, sortedFileNames[targetIndex], 31);
-    outName[31] = '\0';
+    strncpy(outName, sortedFileNames[targetIndex], GAME_NAME_LEN - 1);
+    outName[GAME_NAME_LEN - 1] = '\0';
     
     Serial.printf("File[%d]: %s\n", targetIndex, outName);
     
@@ -306,8 +306,9 @@ void C64GameBrowser::setPath(const char* cpath) {
   sprintf(browserPath, "%s%s", GAME_DIR, cpath);
 }
 
-void C64GameBrowser::setFileExt(const char* fext) {
+void C64GameBrowser::setFileExt(const char* fext, const char* fext2) {
   snprintf(browserExt, sizeof(browserExt), "%s", fext);
+  snprintf(browserExt2, sizeof(browserExt2), "%s", fext2);
 }
 
 // Selezione gioco
@@ -356,7 +357,8 @@ bool C64GameBrowser::fileExists(const char* path) {
 bool C64GameBrowser::isPRG(const char* name) {
     int len = strlen(name);
     if (len <= 4) return false;
-    return (strcasecmp(name + len - 4, browserExt) == 0);
+    const char* ext = name + len - 4;
+    return strcasecmp(ext, browserExt) == 0 || (browserExt2[0] && strcasecmp(ext, browserExt2) == 0);
 }
 
 String C64GameBrowser::getDisplayName(const char* filename) {
@@ -367,7 +369,7 @@ String C64GameBrowser::getDisplayName(const char* filename) {
 
 bool C64GameBrowser::hasImageFile(const char* prgName) {
     String baseName = getDisplayName(prgName);
-    char jpgPath[64];
+    char jpgPath[128];
     snprintf(jpgPath, sizeof(jpgPath), "%s/%s.jpg", browserPath, baseName.c_str());
     return fileExists(jpgPath);
 }
@@ -418,7 +420,7 @@ void C64GameBrowser::drawGameImage() {
     
     String displayName = getDisplayName(currentFile);
     
-    char imagePath[64];
+    char imagePath[128];
     if (hasImageFile(currentFile)) {
         snprintf(imagePath, sizeof(imagePath), "%s/%s.jpg", browserPath, displayName.c_str());
     } else {
@@ -449,6 +451,10 @@ void C64GameBrowser::drawGameName() {
     tft->setTextColor(TFT_CYAN);
     tft->setTextSize(2);
     tft->setTextDatum(TC_DATUM);
+    const int len = strlen(currentFile);
+    if (len > 4 && strcasecmp(currentFile + len - 4, ".crt") == 0) {
+        displayName = "[CRT] " + displayName;
+    }
     tft->fillRect(0, 200, 320, 20, TFT_BLUE);
     tft->drawString(displayName, 160, 200);
 }

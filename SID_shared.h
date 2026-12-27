@@ -102,8 +102,11 @@ inline uint8_t sid_read_register(uint8_t reg) {
     }
     
     switch (reg) {
+        // POTX/POTY: senza paddle valgono $FF. Con 0 i giochi che leggono il secondo
+        // tasto del C64 GS (Pang: pausa) lo vedono sempre premuto.
         case 0x19:
         case 0x1A:
+            return 0xFF;
         case 0x1B:
         case 0x1C:
             return sidReadRegs[reg];

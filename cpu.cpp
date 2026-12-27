@@ -562,7 +562,14 @@ void cpu::resetCPU() {
     memset(colorram, 0, sizeof(colorram));    
     memory[0] = 0x2F;
     memory[1] = 0x37;
-    pc = (uint16_t)kernal[0x1FFC] | ((uint16_t)kernal[0x1FFD] << 8);  
+    // Cartuccia: stato di accensione, fast path fino a $8000 e mappa di memoria aggiornata
+    g_cart.reset();
+    ramLimit = g_cart.active() ? 0x8000 : 0xA000;
+    if (_pla) _pla->refresh();
+    pc = (uint16_t)kernal[0x1FFC] | ((uint16_t)kernal[0x1FFD] << 8);
+    if (g_cart.active() && g_cart.gameLow() && !g_cart.exromLow()) {   // Ultimax: il vettore e' nella cartuccia
+        pc = (uint16_t)g_cart.readH(0xFFFC) | ((uint16_t)g_cart.readH(0xFFFD) << 8);
+    }
     a = 0;
     x = 0; 
     y = 0;

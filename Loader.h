@@ -113,6 +113,12 @@ public:
     
     // carica il gioco selezionato (usa _selectedGamePath)
     bool caricaGiocoSelezionato();
+
+    // ========================================
+    // Cartucce CRT
+    // ========================================
+    bool isCRTSelezionato() const;
+    const char* caricaCRTSelezionato();     // nullptr = ok, altrimenti il messaggio d'errore
     
     void eseguiPRG(uint16_t indirizzoInizio = 0);
     void inizializzaPerPRG();
