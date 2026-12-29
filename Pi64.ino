@@ -390,7 +390,7 @@ void handleGameBrowser() {
         gameBrowser = new C64GameBrowser(&tft, &loader, SD_CS);
         gameBrowser->setLogo(logoPi64_small, 61, 30);
         gameBrowser->setPath("/games");
-        gameBrowser->setFileExt(".prg", ".crt");
+        gameBrowser->setFileExt(".prg", ".crt", ".d64");
         
         if (!gameBrowser->begin(loader.getCurrentFilesystem())) {
             Serial.println("Browser init failed!");
@@ -441,6 +441,7 @@ void handleGameBrowser() {
         
         // Una cartuccia va inserita PRIMA del reset del C64 (e la flash si scrive con core1 fermo)
         const bool isCrt = loader.isCRTSelezionato();
+        const bool isD64 = loader.isD64Selezionato();
         if (isCrt) {
             tft.setTextColor(TFT_WHITE, TFT_BLACK);
             tft.setTextSize(2);
@@ -478,7 +479,18 @@ void handleGameBrowser() {
         // ========================================
         // STEP 5: Carica gioco con Loader!
         // ========================================
-        if (!isCrt && !loader.caricaGiocoSelezionato()) {
+        // D64: la SD resta aperta, il drive virtuale legge i settori mentre il gioco gira
+        if (isD64 && !diskStartGame(loader.getGiocoSelezionato())) {
+            tft.fillScreen(TFT_BLUE);
+            tft.setTextColor(TFT_RED);
+            tft.setTextSize(2);
+            tft.setTextDatum(MC_DATUM);
+            tft.drawString("BAD D64 FILE", 160, 120);
+            delay(3000);
+            rp2040.restart();
+        }
+
+        if (!isCrt && !isD64 && !loader.caricaGiocoSelezionato()) {
             Serial.println("Loading error!");
             tft.fillScreen(TFT_BLUE);
             tft.setTextColor(TFT_RED);
@@ -489,7 +501,7 @@ void handleGameBrowser() {
             return;
         }
 
-        if (loader.getCurrentFilesystem() == FS_SD) {
+        if (!isD64 && loader.getCurrentFilesystem() == FS_SD) {
             loader.closeFilesystem();
             delay(100);
             SPI1.end();
@@ -500,7 +512,7 @@ void handleGameBrowser() {
         // ========================================
         // STEP 6: Esegui gioco
         // ========================================
-        if (!isCrt) {
+        if (!isCrt && !isD64) {
             loader.inizializzaPerPRG();
             loader.eseguiRUN();
         }

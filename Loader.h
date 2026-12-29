@@ -119,6 +119,12 @@ public:
     // ========================================
     bool isCRTSelezionato() const;
     const char* caricaCRTSelezionato();     // nullptr = ok, altrimenti il messaggio d'errore
+
+    // ========================================
+    // Dischi D64 dal menu giochi
+    // ========================================
+    bool isD64Selezionato() const;
+    const char* getGiocoSelezionato() const { return _selectedGamePath; }
     
     void eseguiPRG(uint16_t indirizzoInizio = 0);
     void inizializzaPerPRG();

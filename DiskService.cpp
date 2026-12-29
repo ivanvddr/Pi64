@@ -18,6 +18,7 @@
 #include "cpu.h"
 #include "Loader.h"
 #include "D64Drive.h"
+#include "DiskAutostart.h"
 #include "DiskMenu.h"
 #include "VideoCore.h"
 
@@ -113,6 +114,22 @@ static void postMountMessage(const char* prefix, const char* name) {
   if (n > 4 && strcasecmp(base + n - 4, ".d64") == 0) base[n - 4] = 0;
   snprintf(b, sizeof(b), "%s%.14s", prefix, base);
   uiPostMessage(b, 3000);
+}
+
+bool diskStartGame(const char* path) {
+  g_d64.reset();
+  if (g_file) g_file.close();
+  g_file = loader.openFile(path, "r");
+  if (!g_file) { Serial.printf("[DISK] impossibile aprire %s\n", path); return false; }
+  if (!g_d64.mount(fileRead, nullptr, g_file.size())) {
+    Serial.printf("[DISK] %s: non e' un D64 valido\n", path);
+    g_file.close();
+    return false;
+  }
+  cpu.setDiskTraps(true);
+  autostartArm();
+  Serial.printf("[DISK] avvio di %s\n", path);
+  return true;
 }
 
 static bool doMount(uint8_t idx) {

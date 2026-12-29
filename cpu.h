@@ -85,6 +85,7 @@ public:
   // Drive D64 virtuale (solo modalita' BASIC): intercetta le routine seriali del KERNAL
   void setDiskTraps(bool en) { diskTrapsEnabled = en; }
   bool diskTrapsActive() const { return diskTrapsEnabled; }
+  uint16_t getPC() const { return pc; }
   void setVic(vic2* vic2);
   void setupCIA1(CIA1* cia1);
   void setupCIA2(CIA2* cia2);

@@ -20,6 +20,8 @@
 void diskSetEnabled(bool en);
 // Core0: da chiamare a ogni slice di emuLoop()
 void diskService();
+// Modalita' giochi: monta il D64 scelto nel browser e prepara l'avvio automatico
+bool diskStartGame(const char* path);
 
 // ---- API per il menu (core1) ----
 bool        diskRequestList();            // rilegge la cartella DISK_DIR
@@ -32,4 +34,5 @@ bool        diskRequestEject();
 #else
 inline void diskSetEnabled(bool) {}
 inline void diskService() {}
+inline bool diskStartGame(const char*) { return false; }
 #endif

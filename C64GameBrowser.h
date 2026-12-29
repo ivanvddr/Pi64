@@ -42,7 +42,7 @@ public:
     bool update(uint8_t joyState);
     String getPrgSelected();
     void setPath(const char* cpath);
-    void setFileExt(const char* fext, const char* fext2 = "");
+    void setFileExt(const char* fext, const char* fext2 = "", const char* fext3 = "");
     
 private:
     TFT_eSPI* tft;
@@ -52,6 +52,7 @@ private:
     char browserPath[20] = {0};
     char browserExt[8] = {0};    // ".prg" + terminatore = 5 byte (prima 4: sforava di un byte)
     char browserExt2[8] = {0};   // seconda estensione accettata (".crt"), vuota = nessuna
+    char browserExt3[8] = {0};   // terza (".d64")
     
     const unsigned short* logo;
     int logoWidth;

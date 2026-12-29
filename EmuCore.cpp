@@ -29,6 +29,7 @@
 #include "JoystickRouter.h"
 #include "SkipKeysUtils.h"
 #include "DiskService.h"
+#include "DiskAutostart.h"
 #include "EmuCore.h"
 #include "PS2Keyboard.h"
 
@@ -149,6 +150,7 @@ void emuLoop() {
     if (frameFlag) {
       frameFlag = false;
       updateSkipSequence();
+      autostartService(cpu);                         // D64 scelto dal menu giochi: LOAD e RUN
 #if PROFILE_STATS
       if ((++frames % 250) == 0) {
         uint32_t tot = waitUs + busyUs;

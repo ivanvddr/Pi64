@@ -367,8 +367,8 @@ bool Loader::initSD() {
     delay(100);
 
     // Forza un clock SPI basso e sicuro, invece del default
-    //const uint32_t SD_SPI_CLOCK = 4000000; // 4 MHz
-    const uint32_t SD_SPI_CLOCK = 5000000; // 10 MHz
+    const uint32_t SD_SPI_CLOCK = 4000000; // 4 MHz
+    //const uint32_t SD_SPI_CLOCK = 10000000; // 10 MHz
     
     if (!SD.begin(SD_CS, SD_SPI_CLOCK, SPI1)) {
         Serial.println("SD init fallita!");
@@ -428,6 +428,11 @@ void Loader::closeFilesystem() {
 bool Loader::isCRTSelezionato() const {
     const size_t n = strlen(_selectedGamePath);
     return n > 4 && strcasecmp(_selectedGamePath + n - 4, ".crt") == 0;
+}
+
+bool Loader::isD64Selezionato() const {
+    const size_t n = strlen(_selectedGamePath);
+    return n > 4 && strcasecmp(_selectedGamePath + n - 4, ".d64") == 0;
 }
 
 const char* Loader::caricaCRTSelezionato() {

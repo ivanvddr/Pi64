@@ -306,9 +306,10 @@ void C64GameBrowser::setPath(const char* cpath) {
   sprintf(browserPath, "%s%s", GAME_DIR, cpath);
 }
 
-void C64GameBrowser::setFileExt(const char* fext, const char* fext2) {
+void C64GameBrowser::setFileExt(const char* fext, const char* fext2, const char* fext3) {
   snprintf(browserExt, sizeof(browserExt), "%s", fext);
   snprintf(browserExt2, sizeof(browserExt2), "%s", fext2);
+  snprintf(browserExt3, sizeof(browserExt3), "%s", fext3);
 }
 
 // Selezione gioco
@@ -355,10 +356,13 @@ bool C64GameBrowser::fileExists(const char* path) {
 }
 
 bool C64GameBrowser::isPRG(const char* name) {
+    if (name[0] == '.') return false;          // i "._nome" creati dai Mac
     int len = strlen(name);
     if (len <= 4) return false;
     const char* ext = name + len - 4;
-    return strcasecmp(ext, browserExt) == 0 || (browserExt2[0] && strcasecmp(ext, browserExt2) == 0);
+    return strcasecmp(ext, browserExt) == 0
+        || (browserExt2[0] && strcasecmp(ext, browserExt2) == 0)
+        || (browserExt3[0] && strcasecmp(ext, browserExt3) == 0);
 }
 
 String C64GameBrowser::getDisplayName(const char* filename) {
@@ -454,6 +458,8 @@ void C64GameBrowser::drawGameName() {
     const int len = strlen(currentFile);
     if (len > 4 && strcasecmp(currentFile + len - 4, ".crt") == 0) {
         displayName = "[CRT] " + displayName;
+    } else if (len > 4 && strcasecmp(currentFile + len - 4, ".d64") == 0) {
+        displayName = "[D64] " + displayName;
     }
     tft->fillRect(0, 200, 320, 20, TFT_BLUE);
     tft->drawString(displayName, 160, 200);
