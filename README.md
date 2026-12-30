@@ -12,7 +12,7 @@ The project integrates support for the ILI9341 SPI display, game loading from SD
   -  Cartridges: **.crt support** (Normal 8K/16K/Ultimax, Ocean, C64 Game System, Magic Desk, EasyFlash) with ROM banks cached in the Pico's internal flash.
   -  OSD: on-screen messages (joystick port, disk mounted/ejected, ...) shown in the bottom band of the screen.
 
-# ✨ What's new (not yet in the previous README)
+# ✨ What's new
   - **Cartridge support (.crt)** — see [Cartridges](#-cartridges-crt).
   - **D64 disks from the games browser** with autostart — see [D64 disks](#-d64-disks-in-basic-mode).
   - **CIA-accurate interrupts**: the CPU runs exactly to the cycle a CIA timer underflows (IRQ of CIA1 / NMI of CIA2) and the emulation slice keeps its carry, so a PAL frame is a whole 19656 cycles again and raster splits driven by CIA timers no longer drift.
